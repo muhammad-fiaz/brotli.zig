@@ -62,17 +62,20 @@ pub inline fn suffixOf(transform_idx: usize) []const u8 {
 }
 
 fn toUpperCase(p: []u8) usize {
+    if (p.len == 0) return 0;
     if (p[0] < 0xC0) {
         p[0] = std.ascii.toUpper(p[0]);
         return 1;
     }
-    // An overly simplified uppercasing model for UTF-8.
+    // An overly simplified uppercasing model for UTF-8. The reference writes
+    // continuation bytes into the ring-buffer slack; clamp to the slice so a
+    // short word at the end of a caller-provided buffer cannot panic.
     if (p[0] < 0xE0) {
-        p[1] ^= 32;
+        if (p.len > 1) p[1] ^= 32;
         return 2;
     }
     // An arbitrary transform for three byte characters.
-    p[2] ^= 5;
+    if (p.len > 2) p[2] ^= 5;
     return 3;
 }
 
@@ -158,7 +161,7 @@ pub fn transformDictionaryWord(
         .uppercase_all => {
             var pos: usize = 0;
             var remaining: i32 = wlen;
-            while (remaining > 0) {
+            while (remaining > 0 and pos < tail.len) {
                 const step = toUpperCase(tail[pos..]);
                 pos += step;
                 remaining -= @intCast(step);
@@ -213,4 +216,15 @@ test "cut off transforms resolve" {
     for (cut_off_transforms) |t| {
         try std.testing.expect(t >= -1 and t < num_transforms);
     }
+}
+
+test "uppercase transforms clamp at short word tails" {
+    // A dictionary word can end in a UTF-8 lead byte; the reference writes the
+    // continuation bytes into ring-buffer slack. The Zig transform must clamp
+    // instead of indexing past the word slice.
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), transformDictionaryWord(&buf, "\xE5", 44)); // UPPERCASE_ALL
+    try std.testing.expectEqual(@as(usize, 1), transformDictionaryWord(&buf, "\xE5", 9)); // UPPERCASE_FIRST
+    try std.testing.expectEqual(@as(usize, 1), transformDictionaryWord(&buf, "\xC3", 44));
+    try std.testing.expectEqual(@as(usize, 2), transformDictionaryWord(&buf, "\xC3\xA9", 44));
 }

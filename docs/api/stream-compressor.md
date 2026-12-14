@@ -93,11 +93,13 @@ try out.appendSlice(allocator, final_slice);
 
 ## Metadata Blocks
 
-RFC 7932 section 9.2 permits inserting uncompressed metadata blocks into the bitstream that are skipped by standard decoders:
+RFC 7932 section 9.2 permits inserting uncompressed metadata blocks into the bitstream that are skipped by standard decoders. `emitMetadata` returns the newly emitted bytes as an owned slice (free it with the same allocator):
 
 ```zig
-pub fn emitMetadata(self: *StreamingCompressor, payload: []const u8, writer: *std.Io.Writer) !void
+pub fn emitMetadata(self: *StreamingCompressor, payload: []const u8) ![]u8
 ```
+
+To feed a writer instead, pass the returned slice to `writer.writeAll`. Metadata is not part of the decompressed output; a decoder can observe it through `DecompressionOptions.metadataCallbacks`.
 
 ## Custom Dictionary & Progress
 

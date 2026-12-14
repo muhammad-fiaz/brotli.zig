@@ -593,10 +593,16 @@ pub fn HashToBinaryTree(
             max_distance: usize,
             quality: u32,
             matches: []BackwardMatch,
+            search_static_dictionary: bool,
         ) usize {
             var matches_count: usize = 0;
             const cur_ix_masked = cur_ix & ring_buffer_mask;
             var best_len: usize = 1;
+            // The binary tree indexes positions modulo its own window; farther
+            // lookback would alias tree nodes. Callers may advertise a larger
+            // dictionary-backed range, so clamp here.
+            const hasher_max_backward = self.window_mask - BROTLI_WINDOW_GAP + 1;
+            const max_backward_eff = @min(max_backward, hasher_max_backward);
             const short_match_max_backward: usize = if (quality != 11) 16 else 64;
             const stop = if (cur_ix >= short_match_max_backward) cur_ix - short_match_max_backward else 0;
 
@@ -605,7 +611,7 @@ pub fn HashToBinaryTree(
                 while (i > stop and best_len <= 2) : (i -= 1) {
                     const prev_ix = i;
                     const backward = cur_ix - prev_ix;
-                    if (backward > max_backward) break;
+                    if (backward > max_backward_eff) break;
                     const prev_ix_masked = prev_ix & ring_buffer_mask;
                     if (data[cur_ix_masked] != data[prev_ix_masked] or
                         data[cur_ix_masked + 1] != data[prev_ix_masked + 1])
@@ -631,7 +637,7 @@ pub fn HashToBinaryTree(
                     cur_ix,
                     ring_buffer_mask,
                     max_length,
-                    max_backward,
+                    max_backward_eff,
                     &best_len,
                     matches,
                     &matches_count,
@@ -640,7 +646,9 @@ pub fn HashToBinaryTree(
 
             var dict_matches: [BROTLI_MAX_STATIC_DICTIONARY_MATCH_LEN + 1]u32 = @splat(kInvalidMatch);
             const minlen = @max(4, best_len + 1);
-            if (findAllStaticDictionaryMatches(data[cur_ix_masked..], minlen, max_length, &dict_matches)) {
+            if (search_static_dictionary and
+                findAllStaticDictionaryMatches(data[cur_ix_masked..], minlen, max_length, &dict_matches))
+            {
                 const maxlen = @min(BROTLI_MAX_STATIC_DICTIONARY_MATCH_LEN, max_length);
                 var l = minlen;
                 while (l <= maxlen) : (l += 1) {

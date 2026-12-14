@@ -399,7 +399,7 @@ pub fn HashLongestMatchQuickly(
             var prev_ix = cur_ix -% cached_backward;
 
             out.len_code_delta = 0;
-            if (prev_ix < cur_ix) {
+            if (prev_ix < cur_ix and cached_backward <= max_backward) {
                 prev_ix &= ring_buffer_mask;
                 if (compare_char == data[prev_ix + best_len]) {
                     const len = findMatchLengthWithLimit(data[prev_ix..], data[cur_ix_masked..], max_length);

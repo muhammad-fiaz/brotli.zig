@@ -95,7 +95,7 @@ pub fn decompressInto(
 ) !usize
 ```
 
-Decompresses directly into a caller-provided destination slice; returns the exact number of bytes written. Fails with `error.OutputTooSmall` or `error.ResourceLimitExceeded` if the destination slice is insufficient.
+Decompresses directly into a caller-provided destination slice; returns the exact number of bytes written. Fails with `error.ResourceLimitExceeded` if the destination slice is insufficient, `error.TruncatedInput` if the stream ends early, or the decoder's specific error for malformed input.
 
 ### `compressStream`
 
@@ -153,11 +153,16 @@ Streams compressed Brotli data from a `std.Io.Reader` directly to a `std.Io.Writ
 ## Version Accessors
 
 ```zig
-pub const version = "0.0.7";
-pub const version_number: u32 = 0 * 100 * 100 + 0 * 100 + 7;
-pub const spec_version = "1.2.0";
-pub const spec_version_number: u32 = 10200;
+pub const version = "0.0.8";          // this library's release
+pub const version_number: u32 = 0 * 100 * 100 + 0 * 100 + 8;
+pub const spec_version = "1.2.1";      // Brotli reference implementation release
+pub const spec_version_number: u32 = 10201;
 
-pub fn versionString() []const u8 // Returns "0.0.7"
-pub fn versionNumber() u32        // Returns 7
+pub fn versionString() []const u8 // Returns "0.0.8"
+pub fn versionNumber() u32        // Returns 8
 ```
+
+The Brotli *format* is RFC 7932 (plus the Large Window extension). The
+`spec_version` identifies the upstream Brotli 1.2.1 release whose format
+behavior and bitstreams this implementation follows and interoperates with;
+it is independent of the Zig package version.

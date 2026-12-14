@@ -24,16 +24,21 @@ Defined in `src/brotli.zig`:
 | `InvalidCommand` | Illegal insert-and-copy command code |
 | `InvalidDistance` | Backward reference points beyond the valid ring-buffer window |
 | `InvalidDictionaryReference` | Transform or dictionary index is out of bounds |
-| `ResourceLimitExceeded` | Ring buffer size exceeds `ringBufferSizeLimit` |
-| `OutputLimitExceeded` | Decompressed payload exceeds `maxOutputSize` |
+| `ResourceLimitExceeded` | Decoder resource limit: ring buffer exceeds `ringBufferSizeLimit` (or the raw `ErrorCode.resource_limit`) |
+| `OutputLimitExceeded` | One-shot helpers only: decompressed payload exceeds `maxOutputSize` |
 | `OutOfMemory` | Memory allocator failed to allocate workspace or output |
 | `InvalidParameter` | An invalid configuration parameter or option was supplied |
-| `InvalidStreamingState` | Decoder or encoder operation attempted in an inconsistent state |
-| `NeedsMoreInput` | Streaming input exhausted before stream completed |
-| `NeedsMoreOutput` | Destination buffer filled while uncompressed data remains |
-| `BrotliCompressionError` | Encoder failure during compression |
-| `BrotliDecompressionError` | Decoder failure during decompression |
+| `InvalidStreamingState` | Decoder or encoder operation attempted in an inconsistent state (e.g. feeding after `endInput`) |
+| `NeedsMoreInput` | Reserved for callers matching streaming outcomes; `decompressStream` reports `DecodeResult.needs_more_input` |
+| `NeedsMoreOutput` | Reserved for callers matching streaming outcomes; `decompressStream` reports `DecodeResult.needs_more_output` |
+| `BrotliCompressionError` | Legacy encoder failure name |
+| `BrotliCompressionFailed` | Encoder failure during compression (returned by `Encoder.compressStream`) |
+| `BrotliDecompressionError` | Legacy decoder failure name |
 | `BrotliStreamError` | Generic streaming I/O pipeline failure |
+| `UnexpectedSuccess` | `ErrorCode.toError()` was called on a success/needs-more code |
+
+`brotli.Error` is a canonical superset for callers that want a single name
+space; individual functions return their own precise error sets.
 
 ## Detailed Diagnostic Codes (`ErrorCode`)
 

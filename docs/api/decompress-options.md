@@ -45,7 +45,7 @@ pub const DecompressionOptions = struct {
 | `customDictionary` | `?[]const u8` | `null` | Pre-attached raw dictionary matching the dictionary used during compression. |
 | `sharedDictionary` | `?*const SharedDictionary` | `null` | Pre-attached compound dictionary containing prefix chunks. |
 | `ringBufferSizeLimit` | `usize` | `0` | Upper limit on allocated ring buffer capacity. If a stream demands a larger window, decoding aborts with `error.ResourceLimitExceeded`. `0` means unbounded. |
-| `maxOutputSize` | `?usize` | `null` | Maximum allowed uncompressed byte count. Protects against zip-bomb and decompression amplification attacks. |
+| `maxOutputSize` | `?usize` | `null` | Maximum allowed uncompressed byte count. Protects against zip-bomb and decompression amplification attacks. The one-shot helpers report `error.OutputLimitExceeded`; the low-level decoder reports `ErrorCode.resource_limit` (`error.ResourceLimitExceeded`). |
 | `metadataCallbacks` | `?MetadataCallbacks` | `null` | Optional hooks fired when encountering RFC 7932 section 9.2 metadata blocks. |
 
 ## Metadata Callbacks (`MetadataCallbacks`)

@@ -46,18 +46,22 @@ All format constants defined by RFC 7932 reside in `src/common/constants.zig` an
 ## Library Version Identifiers
 
 ```zig
-pub const version = "0.0.7";
-pub const version_number: u32 = 0 * 100 * 100 + 0 * 100 + 7;
+pub const version = "0.0.8";
+pub const version_number: u32 = 0 * 100 * 100 + 0 * 100 + 8;
 pub const versionNumberValue: u32 = version_number;
 
-pub const spec_version = "1.2.0";
-pub const spec_version_number: u32 = 10200;
-pub const specVersion = "1.2.0";
-pub const specVersionNumber: u32 = 10200;
+pub const spec_version = "1.2.1";
+pub const spec_version_number: u32 = 10201;
+pub const specVersion = "1.2.1";
+pub const specVersionNumber: u32 = 10201;
 
 pub fn versionString() []const u8 { return version; }
 pub fn versionNumber() u32 { return version_number; }
 ```
+
+`version` is the Zig package release; `spec_version` tracks the upstream
+Brotli reference release (1.2.1) whose format behavior this implementation
+follows. The format itself is RFC 7932 plus the Large Window extension.
 
 ## Example Usage
 

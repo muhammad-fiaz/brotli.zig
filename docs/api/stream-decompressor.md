@@ -110,9 +110,9 @@ pub fn endInput(self: *StreamingDecompressor) void
 pub fn take(self: *StreamingDecompressor, out: []u8) !usize
 ```
 
-- `feed(chunk)`: Appends compressed bytes to the decompressor's internal intake. Returns error if memory allocation fails.
-- `take(out)`: Decodes available uncompressed data into `out`, returning the number of bytes written.
-- `endInput()`: Notifies the decompressor that all input has been sent.
+- `feed(chunk)`: Appends compressed bytes to the decompressor's internal intake. Fails with `error.InvalidStreamingState` after `endInput()` or completion, and with the allocator's error if growth fails.
+- `take(out)`: Decodes available uncompressed data into `out`, returning the number of bytes written. After `endInput()`, an incomplete stream fails with `error.TruncatedInput` instead of returning zero forever; corrupt streams fail with the decoder's specific error.
+- `endInput()`: Notifies the decompressor that all input has been sent (idempotent). Drain with `take` afterwards.
 
 ### Feed & Take Loop Example
 
@@ -129,9 +129,9 @@ for (network_packets) |packet| {
     }
 }
 
-// Signal EOF
+// Signal EOF; take() reports truncation or corruption explicitly.
 stream_dec.endInput();
-while (!stream_dec.isFinished()) {
+while (true) {
     const n = try stream_dec.take(&out_buf);
     if (n == 0) break;
     // Process final out_buf[0..n]...

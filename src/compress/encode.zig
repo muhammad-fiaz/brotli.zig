@@ -14,6 +14,8 @@ const dictionary = @import("../dictionary/dictionary.zig");
 const static_dict = @import("static_dict.zig");
 const prefix_ranges = @import("../common/prefix_ranges.zig");
 const shared_dict = @import("../common/shared_dictionary.zig");
+const dictionary_set = @import("../common/dictionary_set.zig");
+const custom_dictionary = @import("custom_dictionary.zig");
 const utf8_util = @import("utf8_util.zig");
 pub const compress_fragment = @import("compress_fragment.zig");
 pub const compress_fragment_two_pass = @import("compress_fragment_two_pass.zig");
@@ -101,12 +103,29 @@ pub const paramLargeWindow: u32 = 6;
 pub const paramNPostfix: u32 = 7;
 pub const paramNDirect: u32 = 8;
 const MAX_MLEN = 1 << 24;
+/// Position mask for the encoder's sliding history buffer. Positions are
+/// bounded by the format's signed 32-bit distance space (`MAX_ALLOWED_DISTANCE`
+/// is 0x7FFFFFFC), so a 31-bit mask is the identity for every live position and
+/// the match finders never alias. This also lets a dictionary occupy the full
+/// range the decoder accepts instead of an artificial 16 MiB window.
+const RING_MASK: usize = (1 << 31) - 1;
+/// Highest buffer position that may be addressed during one emit.
+const MAX_BUFFER_POS: usize = RING_MASK + 1;
+/// Largest amount of input emitted in a single metablock. Bounds the
+/// position reserve that `compact` must leave free.
+const EMIT_RESERVE: usize = 1 << 20;
 const WINDOW_GAP = 16;
 const MIN_WINDOW = 10;
 const MAX_WINDOW = 24;
 const LARGE_MAX_WINDOW = constants.LARGE_MAX_WBITS;
 /// Widest possible distance alphabet across every supported configuration.
 const DIST_ALPHABET_MAX = 544;
+/// Clamps parameters to the values the format and the algorithms support.
+fn sanitizeOptions(opts: *Options) void {
+    if (opts.quality > 11) opts.quality = 11;
+    // The static-entropy fast paths cannot describe large-window streams.
+    if (opts.quality <= 2) opts.largeWindow = false;
+}
 fn effectiveWindow(opts: Options) u32 {
     var w = opts.lgWin;
     if (opts.quality <= 1 and w < 18) w = 18;
@@ -513,9 +532,8 @@ fn evalCombinedLiteralModel(
 /// revisit types).
 fn varLenUint8Bits(v: u32) usize {
     if (v == 0) return 1;
-    if (v == 1) return 4;
     const nb: usize = @intCast(std.math.log2_int(u32, v));
-    return 4 + 2 * nb;
+    return 4 + nb;
 }
 fn measureSwitchBits(st: *const SwitchTables) usize {
     const type_alphabet: u32 = st.ndistinct + 2;
@@ -985,8 +1003,14 @@ pub const Encoder = struct {
     started: bool = false,
     finished_: bool = false,
     failed: bool = false,
+    /// Set when `compact` rebased buffer coordinates; persistent hash tables
+    /// hold stale positions and must be cleared and restitched.
+    rehash: bool = false,
     input_total_seen: usize = 0,
-    custom_dict: []const u8 = &.{},
+    /// Dictionary chunks attached for the current stream, in attach order.
+    /// Kept so `reset(null)` can restore them without caller intervention.
+    dict_chunks: [16][]const u8 = undefined,
+    dict_chunk_count: usize = 0,
     /// Total size of every dictionary chunk attached for the current stream.
     /// Static-dictionary references are offset by this amount so the decoder
     /// resolves them past the attached dictionary instead of colliding with
@@ -997,6 +1021,14 @@ pub const Encoder = struct {
     /// Index one past the last custom-dictionary byte in current buffer
     /// coordinates; 0 when no dictionary is in play.
     dict_front_idx: usize = 0,
+    /// Custom word/transform configuration borrowed from an attached shared
+    /// dictionary (must outlive the encoder).
+    dict_set: ?*const dictionary_set.Set = null,
+    /// Lazy match index over the custom dictionary.
+    custom_index: ?custom_dictionary.Index = null,
+    /// Context mode used for dictionary selection in the current block; also
+    /// written to the stream so the decoder selects identically.
+    dict_context_mode: ?context.ContextType = null,
     /// Sanitized distance-coding parameters.
     npostfix: u32 = 0,
     ndirect: u32 = 0,
@@ -1098,6 +1130,7 @@ pub const Encoder = struct {
     }
     pub fn init(allocator: std.mem.Allocator, options: Options) Encoder {
         var opts = options;
+        sanitizeOptions(&opts);
         sanitizeDistanceParams(&opts);
         var e = Encoder{
             .allocator = allocator,
@@ -1111,10 +1144,10 @@ pub const Encoder = struct {
         e.match_max_dist = e.max_backward;
         e.refreshDistParams();
         if (opts.customDictionary) |d| {
-            _ = e.attachDictionary(d);
+            if (!e.attachDictionary(d)) e.failed = true;
         }
         if (opts.sharedDictionary) |sd| {
-            _ = e.attachSharedDictionary(sd);
+            if (!e.attachSharedDictionary(sd)) e.failed = true;
         }
         return e;
     }
@@ -1228,12 +1261,14 @@ pub const Encoder = struct {
             h.deinit(self.allocator);
             self.h10_hasher = null;
         }
+        if (self.custom_index) |*index| index.deinit();
         self.fast_buf.deinit(self.allocator);
     }
     /// Resets the encoder state for a new stream, reusing allocated buffers and lookup tables.
     pub fn reset(self: *Encoder, options: ?Options) void {
         if (options) |opts| {
             var o = opts;
+            sanitizeOptions(&o);
             sanitizeDistanceParams(&o);
             self.options = o;
             self.window_bits = effectiveWindow(o);
@@ -1272,20 +1307,19 @@ pub const Encoder = struct {
         if (self.h95_num) |b| @memset(b, 0);
         if (self.h95_buckets) |b| @memset(b, 0);
         if (self.h10_hasher) |*h| {
-            if (options != null) {
-                h.deinit(self.allocator);
-                self.h10_hasher = null;
-            } else {
-                h.prepare();
-            }
+            // The binary-tree forest is sized for the stream that created it
+            // (one-shot inputs shrink it), so it cannot be reused safely for a
+            // different stream. Recreate it lazily on the next HQ block.
+            h.deinit(self.allocator);
+            self.h10_hasher = null;
         }
         self.fast_buf.clearRetainingCapacity();
         self.fast_dist_cache = .{ 4, 11, 15, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         self.fast_saved_dist_cache = .{ 4, 11, 15, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         self.fast_last_insert_len = 0;
         self.failed = false;
+        self.rehash = false;
         self.input_total_seen = 0;
-        self.custom_dict = &.{};
         self.attached_dict_len = 0;
         self.dict_applied = false;
         self.dict_seeded = false;
@@ -1293,12 +1327,39 @@ pub const Encoder = struct {
         self.stream_pos = 0;
         self.p1 = 0;
         self.p2 = 0;
-        if (self.options.customDictionary) |d| {
-            _ = self.attachDictionary(d);
+        if (options == null) {
+            // Keep the dictionaries attached to this context: a reset for
+            // reuse must not silently change what the stream can reference.
+            const saved_chunks = self.dict_chunks;
+            const saved_count = self.dict_chunk_count;
+            self.dict_chunk_count = 0;
+            for (saved_chunks[0..saved_count]) |chunk| {
+                if (!self.attachDictionary(chunk)) {
+                    self.failed = true;
+                    break;
+                }
+            }
+        } else {
+            self.dict_chunk_count = 0;
+            if (self.custom_index) |*index| index.deinit();
+            self.custom_index = null;
+            self.dict_set = null;
+            if (self.options.customDictionary) |d| {
+                _ = self.attachDictionary(d);
+            }
+            if (self.options.sharedDictionary) |sd| {
+                _ = self.attachSharedDictionary(sd);
+            }
         }
-        if (self.options.sharedDictionary) |sd| {
-            _ = self.attachSharedDictionary(sd);
+    }
+
+    /// Builds the custom-dictionary match index on first use.
+    fn ensureCustomIndex(self: *Encoder) !?*const custom_dictionary.Index {
+        const set = self.dict_set orelse return null;
+        if (self.custom_index == null) {
+            self.custom_index = try custom_dictionary.Index.build(self.allocator, set);
         }
+        return &self.custom_index.?;
     }
     /// Compresses a slice of input and returns an allocated output slice.
     pub fn compress(self: *Encoder, input: []const u8) ![]u8 {
@@ -1350,6 +1411,7 @@ pub const Encoder = struct {
             paramQuality => {
                 if (self.started) return false;
                 self.options.quality = @min(value, 11);
+                if (self.options.quality <= 2) self.options.largeWindow = false;
             },
             paramLgWin => {
                 if (self.started) return false;
@@ -1423,10 +1485,16 @@ pub const Encoder = struct {
         if (data.len == 0) return true;
         // soft no-op
 
-        if (data.len > (1 << 24)) return false;
         if (self.started or self.input_total_seen != 0) return false;
-        if (self.dict_front_idx + data.len > (1 << 24)) return false;
+        if (self.dict_chunk_count == self.dict_chunks.len) return false;
+        // Keep one emit reserve free and stay within the decoder's limit.
+        // Subtraction form avoids `usize` overflow on 32-bit hosts.
+        const max_dict = @min(MAX_BUFFER_POS - EMIT_RESERVE - 16, shared_dict.MAX_RAW_DICT_SIZE);
+        if (self.dict_front_idx > max_dict) return false;
+        if (data.len > max_dict - self.dict_front_idx) return false;
         self.buf.appendSlice(self.allocator, data) catch return false;
+        self.dict_chunks[self.dict_chunk_count] = data;
+        self.dict_chunk_count += 1;
         self.dict_front_idx += data.len;
         self.attached_dict_len += data.len;
         self.consumed = self.dict_front_idx;
@@ -1434,15 +1502,42 @@ pub const Encoder = struct {
         self.dict_seeded = true;
         return true;
     }
-    /// Attaches a shared dictionary containing one or more compound prefix chunks.
+    /// Attaches a shared dictionary containing one or more compound prefix
+    /// chunks. All-or-nothing: on failure the encoder keeps the chunks it had
+    /// before the call.
     pub fn attachSharedDictionary(self: *Encoder, dict: *const shared_dict.SharedDictionary) bool {
+        if (dict.set.initialized and self.dict_set != null and self.dict_set.? != &dict.set) return false;
+        const saved_buf_len = self.buf.items.len;
+        const saved_chunks = self.dict_chunk_count;
+        const saved_front = self.dict_front_idx;
+        const saved_total = self.attached_dict_len;
+        const saved_consumed = self.consumed;
         for (dict.prefixes[0..dict.prefix_count]) |chunk| {
-            if (!self.attachDictionary(chunk)) return false;
+            if (!self.attachDictionary(chunk)) {
+                self.buf.shrinkRetainingCapacity(saved_buf_len);
+                self.dict_chunk_count = saved_chunks;
+                self.dict_front_idx = saved_front;
+                self.attached_dict_len = saved_total;
+                self.consumed = saved_consumed;
+                return false;
+            }
+        }
+        if (dict.set.initialized) {
+            self.dict_set = &dict.set;
+            if (self.custom_index) |*index| index.deinit();
+            self.custom_index = null;
         }
         return true;
     }
     pub fn compressStream(self: *Encoder, op: Operation, input: ?[]const u8) !void {
         if (self.failed) return error.BrotliCompressionFailed;
+        // A finished stream is closed: finishing again is a no-op, any other
+        // operation would append data after the final ISLAST meta-block.
+        if (self.finished_) {
+            if (op == .finish) return;
+            return error.InvalidStreamingState;
+        }
+        errdefer self.failed = true;
         if (input) |data| {
             // Metadata payloads ride the input parameter but are not stream
 
@@ -1475,7 +1570,7 @@ pub const Encoder = struct {
                 try self.emitMetadataBlock(payload);
             },
             .process => {
-                const high_water = self.blockSize();
+                const high_water = @min(self.blockSize(), EMIT_RESERVE);
                 while (self.buf.items.len >= self.consumed + high_water) {
                     try self.emitBlock(high_water, false);
                     self.consumed += high_water;
@@ -1491,18 +1586,54 @@ pub const Encoder = struct {
         }
     }
     fn compact(self: *Encoder) !void {
-        // Retain up to max_backward history bytes for cross-block matches.
-
-        const keep_from = if (self.consumed > self.max_backward)
+        // Retain up to max_backward history bytes for cross-block matches, and
+        // never let a live buffer position exceed MAX_BUFFER_POS: the
+        // specialized match finders index the buffer through RING_MASK, which
+        // is only the identity while every position fits in one mask period.
+        var keep_from = if (self.consumed > self.max_backward)
             self.consumed - self.max_backward
         else
             0;
-        if (keep_from > (1 << 20)) {
-            const keep = self.buf.items[keep_from..];
-            std.mem.copyForwards(u8, self.buf.items[0..keep.len], keep);
-            self.buf.shrinkRetainingCapacity(keep.len);
-            self.consumed -= keep_from;
-            self.dict_front_idx -= @min(self.dict_front_idx, keep_from);
+        const headroom = EMIT_RESERVE + 16;
+        if (self.consumed + headroom > MAX_BUFFER_POS) {
+            keep_from = @max(keep_from, self.consumed + headroom - MAX_BUFFER_POS);
+        }
+        if (keep_from == 0) return;
+        // Round up to a coarse granule so a rebase is not repeated for every
+        // tiny block once the position ceiling is reached.
+        keep_from = @min(self.consumed, (keep_from + 0xFFFF) & ~@as(usize, 0xFFFF));
+        // The two bytes preceding a block feed the literal-context model; keep
+        // them so a block that starts right after a rebase still sees the real
+        // predecessor bytes instead of zeros.
+        if (self.consumed >= 2) keep_from = @min(keep_from, self.consumed - 2);
+        if (keep_from == 0) return;
+
+        const keep = self.buf.items[keep_from..];
+        std.mem.copyForwards(u8, self.buf.items[0..keep.len], keep);
+        self.buf.shrinkRetainingCapacity(keep.len);
+        self.consumed -= keep_from;
+        self.dict_front_idx -= @min(self.dict_front_idx, keep_from);
+        self.rehash = true;
+    }
+    /// Prepares or stitches a persistent hasher. After `compact` rebased the
+    /// buffer coordinates, stale positions must be discarded and the recent
+    /// history re-indexed before searching.
+    fn prepareHasher(
+        self: *Encoder,
+        hasher: anytype,
+        one_shot: bool,
+        data_len: usize,
+        ringbuffer: []const u8,
+        mask: usize,
+    ) void {
+        if (self.stream_pos == 0 or self.rehash) {
+            hasher.prepare(one_shot, data_len, ringbuffer);
+            if (self.stream_pos != 0) {
+                hasher.stitchToPreviousBlock(data_len, self.consumed, ringbuffer, mask);
+            }
+            self.rehash = false;
+        } else {
+            hasher.stitchToPreviousBlock(data_len, self.consumed, ringbuffer, mask);
         }
     }
     /// Emits a metadata metablock (RFC 7932 section 9.2): ISLAST=0,
@@ -1625,7 +1756,7 @@ pub const Encoder = struct {
         }
         const block_lim = if (is_last) self.maxMetablockSize() else self.blockSize();
         while (remaining > 0) {
-            const take = @min(remaining, block_lim);
+            const take = @min(remaining, @min(block_lim, EMIT_RESERVE));
             const chunk_last = is_last and take == remaining;
             try self.emitBlock(take, chunk_last);
             self.consumed += take;
@@ -1789,23 +1920,20 @@ pub const Encoder = struct {
             }
         }
 
+        const saved_buf_len = self.buf.items.len;
         try self.buf.appendNTimes(self.allocator, 0, 16);
-        defer self.buf.shrinkRetainingCapacity(self.buf.items.len - 16);
+        defer self.buf.shrinkRetainingCapacity(saved_buf_len);
         const ringbuffer = self.buf.items;
-        const mask: usize = (1 << 24) - 1;
+        const mask: usize = RING_MASK;
 
         var h2 = hlmq.H2.init(self.h2_buckets.?);
         const one_shot = (self.stream_pos == 0 and is_last);
-        if (self.stream_pos == 0) {
-            h2.prepare(one_shot, data.len, ringbuffer);
-        } else {
-            h2.stitchToPreviousBlock(data.len, self.consumed, ringbuffer, mask);
-        }
+        self.prepareHasher(&h2, one_shot, data.len, ringbuffer, mask);
 
         const num_direct_codes: usize = 0;
         const postfix_bits: usize = 0;
         const max_distance = (1 << 24) * 4 - 4;
-        const num_distance_symbols: usize = 64;
+        const num_distance_symbols: usize = @intCast(self.dist_alphabet_max);
 
         var num_commands: usize = 0;
         var num_literals: usize = 0;
@@ -1921,23 +2049,20 @@ pub const Encoder = struct {
             }
         }
 
+        const saved_buf_len = self.buf.items.len;
         try self.buf.appendNTimes(self.allocator, 0, 16);
-        defer self.buf.shrinkRetainingCapacity(self.buf.items.len - 16);
+        defer self.buf.shrinkRetainingCapacity(saved_buf_len);
         const ringbuffer = self.buf.items;
-        const mask: usize = (1 << 24) - 1;
+        const mask: usize = RING_MASK;
 
         var h3 = hlmq.H3.init(self.h3_buckets.?);
         const one_shot = (self.stream_pos == 0 and is_last);
-        if (self.stream_pos == 0) {
-            h3.prepare(one_shot, data.len, ringbuffer);
-        } else {
-            h3.stitchToPreviousBlock(data.len, self.consumed, ringbuffer, mask);
-        }
+        self.prepareHasher(&h3, one_shot, data.len, ringbuffer, mask);
 
         const num_direct_codes: usize = 0;
         const postfix_bits: usize = 0;
         const max_distance = (1 << 24) * 4 - 4;
-        const num_distance_symbols: usize = 64;
+        const num_distance_symbols: usize = @intCast(self.dist_alphabet_max);
 
         var num_commands: usize = 0;
         var num_literals: usize = 0;
@@ -2053,23 +2178,20 @@ pub const Encoder = struct {
             }
         }
 
+        const saved_buf_len = self.buf.items.len;
         try self.buf.appendNTimes(self.allocator, 0, 16);
-        defer self.buf.shrinkRetainingCapacity(self.buf.items.len - 16);
+        defer self.buf.shrinkRetainingCapacity(saved_buf_len);
         const ringbuffer = self.buf.items;
-        const mask: usize = (1 << 24) - 1;
+        const mask: usize = RING_MASK;
 
         var h4 = hlmq.H4.init(self.h4_buckets.?);
         const one_shot = (self.stream_pos == 0 and is_last);
-        if (self.stream_pos == 0) {
-            h4.prepare(one_shot, data.len, ringbuffer);
-        } else {
-            h4.stitchToPreviousBlock(data.len, self.consumed, ringbuffer, mask);
-        }
+        self.prepareHasher(&h4, one_shot, data.len, ringbuffer, mask);
 
         const num_direct_codes: usize = 0;
         const postfix_bits: usize = 0;
         const max_distance = (1 << 24) * 4 - 4;
-        const num_distance_symbols: usize = 64;
+        const num_distance_symbols: usize = @intCast(self.dist_alphabet_max);
 
         var num_commands: usize = 0;
         var num_literals: usize = 0;
@@ -2191,23 +2313,20 @@ pub const Encoder = struct {
             }
         }
 
+        const saved_buf_len = self.buf.items.len;
         try self.buf.appendNTimes(self.allocator, 0, 16);
-        defer self.buf.shrinkRetainingCapacity(self.buf.items.len - 16);
+        defer self.buf.shrinkRetainingCapacity(saved_buf_len);
         const ringbuffer = self.buf.items;
-        const mask: usize = (1 << 24) - 1;
+        const mask: usize = RING_MASK;
 
         var h58 = hlms.H58.init(self.h58_num.?, self.h58_tags.?, self.h58_buckets.?);
         const one_shot = (self.stream_pos == 0 and is_last);
-        if (self.stream_pos == 0) {
-            h58.prepare(one_shot, data.len, ringbuffer);
-        } else {
-            h58.stitchToPreviousBlock(data.len, self.consumed, ringbuffer, mask);
-        }
+        self.prepareHasher(&h58, one_shot, data.len, ringbuffer, mask);
 
         const num_direct_codes: usize = 0;
         const postfix_bits: usize = 0;
         const max_distance = (1 << 24) * 4 - 4;
-        const num_distance_symbols: usize = 64;
+        const num_distance_symbols: usize = @intCast(self.dist_alphabet_max);
 
         var num_commands: usize = 0;
         var num_literals: usize = 0;
@@ -2329,23 +2448,20 @@ pub const Encoder = struct {
             }
         }
 
+        const saved_buf_len = self.buf.items.len;
         try self.buf.appendNTimes(self.allocator, 0, 16);
-        defer self.buf.shrinkRetainingCapacity(self.buf.items.len - 16);
+        defer self.buf.shrinkRetainingCapacity(saved_buf_len);
         const ringbuffer = self.buf.items;
-        const mask: usize = (1 << 24) - 1;
+        const mask: usize = RING_MASK;
 
         var h68 = hlms.H68.init(self.h68_num.?, self.h68_tags.?, self.h68_buckets.?);
         const one_shot = (self.stream_pos == 0 and is_last);
-        if (self.stream_pos == 0) {
-            h68.prepare(one_shot, data.len, ringbuffer);
-        } else {
-            h68.stitchToPreviousBlock(data.len, self.consumed, ringbuffer, mask);
-        }
+        self.prepareHasher(&h68, one_shot, data.len, ringbuffer, mask);
 
         const num_direct_codes: usize = 0;
         const postfix_bits: usize = 0;
         const max_distance = (1 << 24) * 4 - 4;
-        const num_distance_symbols: usize = 64;
+        const num_distance_symbols: usize = @intCast(self.dist_alphabet_max);
 
         var num_commands: usize = 0;
         var num_literals: usize = 0;
@@ -2467,23 +2583,20 @@ pub const Encoder = struct {
             }
         }
 
+        const saved_buf_len = self.buf.items.len;
         try self.buf.appendNTimes(self.allocator, 0, 16);
-        defer self.buf.shrinkRetainingCapacity(self.buf.items.len - 16);
+        defer self.buf.shrinkRetainingCapacity(saved_buf_len);
         const ringbuffer = self.buf.items;
-        const mask: usize = (1 << 24) - 1;
+        const mask: usize = RING_MASK;
 
         var h78 = hlms.H78.init(self.h78_num.?, self.h78_tags.?, self.h78_buckets.?);
         const one_shot = (self.stream_pos == 0 and is_last);
-        if (self.stream_pos == 0) {
-            h78.prepare(one_shot, data.len, ringbuffer);
-        } else {
-            h78.stitchToPreviousBlock(data.len, self.consumed, ringbuffer, mask);
-        }
+        self.prepareHasher(&h78, one_shot, data.len, ringbuffer, mask);
 
         const num_direct_codes: usize = 0;
         const postfix_bits: usize = 0;
         const max_distance = (1 << 24) * 4 - 4;
-        const num_distance_symbols: usize = 64;
+        const num_distance_symbols: usize = @intCast(self.dist_alphabet_max);
 
         var num_commands: usize = 0;
         var num_literals: usize = 0;
@@ -2603,23 +2716,20 @@ pub const Encoder = struct {
             }
         }
 
+        const saved_buf_len = self.buf.items.len;
         try self.buf.appendNTimes(self.allocator, 0, 16);
-        defer self.buf.shrinkRetainingCapacity(self.buf.items.len - 16);
+        defer self.buf.shrinkRetainingCapacity(saved_buf_len);
         const ringbuffer = self.buf.items;
-        const mask: usize = (1 << 24) - 1;
+        const mask: usize = RING_MASK;
 
         var h85 = hlm.H85.init(self.h85_num.?, self.h85_buckets.?);
         const one_shot = (self.stream_pos == 0 and is_last);
-        if (self.stream_pos == 0) {
-            h85.prepare(one_shot, data.len, ringbuffer);
-        } else {
-            h85.stitchToPreviousBlock(data.len, self.consumed, ringbuffer, mask);
-        }
+        self.prepareHasher(&h85, one_shot, data.len, ringbuffer, mask);
 
         const num_direct_codes: usize = 0;
         const postfix_bits: usize = 0;
         const max_distance = (1 << 24) * 4 - 4;
-        const num_distance_symbols: usize = 64;
+        const num_distance_symbols: usize = @intCast(self.dist_alphabet_max);
 
         var num_commands: usize = 0;
         var num_literals: usize = 0;
@@ -2739,23 +2849,20 @@ pub const Encoder = struct {
             }
         }
 
+        const saved_buf_len = self.buf.items.len;
         try self.buf.appendNTimes(self.allocator, 0, 16);
-        defer self.buf.shrinkRetainingCapacity(self.buf.items.len - 16);
+        defer self.buf.shrinkRetainingCapacity(saved_buf_len);
         const ringbuffer = self.buf.items;
-        const mask: usize = (1 << 24) - 1;
+        const mask: usize = RING_MASK;
 
         var h95 = hlm.H95.init(self.h95_num.?, self.h95_buckets.?);
         const one_shot = (self.stream_pos == 0 and is_last);
-        if (self.stream_pos == 0) {
-            h95.prepare(one_shot, data.len, ringbuffer);
-        } else {
-            h95.stitchToPreviousBlock(data.len, self.consumed, ringbuffer, mask);
-        }
+        self.prepareHasher(&h95, one_shot, data.len, ringbuffer, mask);
 
         const num_direct_codes: usize = 0;
         const postfix_bits: usize = 0;
         const max_distance = (1 << 24) * 4 - 4;
-        const num_distance_symbols: usize = 64;
+        const num_distance_symbols: usize = @intCast(self.dist_alphabet_max);
 
         var num_commands: usize = 0;
         var num_literals: usize = 0;
@@ -2849,9 +2956,14 @@ pub const Encoder = struct {
         if (self.h10_hasher == null) {
             self.h10_hasher = try h2bt.HashToBinaryTree(17, 64, 128).init(
                 self.allocator,
-                @as(u5, @intCast(self.window_bits)),
+                // Bound the binary-tree workspace: the full large-window
+                // size (up to 2^30 nodes) would be gigabytes, while history
+                // beyond the ring mask is not addressable by this path.
+                @as(u5, @intCast(@min(self.window_bits, 24))),
                 one_shot,
-                data.len,
+                // Positions include any dictionary prefix already in the
+                // buffer, so the workspace must cover it too.
+                self.consumed + data.len,
             );
         }
 
@@ -2876,13 +2988,25 @@ pub const Encoder = struct {
             }
         }
 
+        const saved_buf_len = self.buf.items.len;
         try self.buf.appendNTimes(self.allocator, 0, 16);
-        defer self.buf.shrinkRetainingCapacity(self.buf.items.len - 16);
+        defer self.buf.shrinkRetainingCapacity(saved_buf_len);
         const ringbuffer = self.buf.items;
-        const mask: usize = (1 << 24) - 1;
+        const mask: usize = RING_MASK;
 
-        if (self.stream_pos == 0) {
+        if (self.stream_pos == 0 or self.rehash) {
             self.h10_hasher.?.prepare();
+            if (self.dict_front_idx > 0) {
+                // Index the attached dictionary so its words are reachable as
+                // ordinary backward references. Only the addressable window
+                // needs indexing.
+                const hasher_lgwin: usize = @min(self.window_bits, 24);
+                const window: usize = (@as(usize, 1) << @intCast(hasher_lgwin)) - WINDOW_GAP;
+                const prime_start = self.dict_front_idx - @min(self.dict_front_idx, window);
+                self.h10_hasher.?.storeRange(ringbuffer, mask, prime_start, self.dict_front_idx);
+            }
+            if (self.stream_pos != 0) self.h10_hasher.?.stitchToPreviousBlock(data.len, self.consumed, ringbuffer, mask);
+            self.rehash = false;
         } else {
             self.h10_hasher.?.stitchToPreviousBlock(data.len, self.consumed, ringbuffer, mask);
         }
@@ -2901,7 +3025,41 @@ pub const Encoder = struct {
             @intCast(num_direct_codes),
             constants.MAX_DISTANCE_BITS,
         );
-        const max_distance = (1 << 24) * 4 - 4;
+        var max_distance: usize = (1 << 24) * 4 - 4;
+        if (self.options.largeWindow) {
+            const limit = constants.calculateDistanceCodeLimit(
+                constants.MAX_ALLOWED_DISTANCE,
+                @intCast(distance_postfix_bits),
+                @intCast(num_direct_codes),
+            );
+            alphabet_size_limit = limit.max_alphabet_size;
+            max_distance = limit.max_distance;
+        }
+
+        // The attached dictionary sits in front of the stream in the buffer.
+        const dict_prefix = self.dict_front_idx;
+        const dict_gap = self.attached_dict_len;
+
+        const literal_context_mode: context.ContextType = if (quality >= 10 and !utf8_util.brotliIsMostlyUTF8(ringbuffer, self.consumed, mask, data.len, utf8_util.MIN_UTF8_RATIO))
+            .signed
+        else
+            .utf8;
+
+        var dict_ctx_storage: custom_dictionary.DictionaryCtx = undefined;
+        var dict_ctx: ?*const custom_dictionary.DictionaryCtx = null;
+        if (self.dict_set != null) {
+            const index = (try self.ensureCustomIndex()) orelse unreachable;
+            dict_ctx_storage = .{
+                .set = self.dict_set.?,
+                .index = index,
+                .builtin_lut = try self.ensureStaticLut(),
+                .context_lut = context.contextLut(literal_context_mode),
+                .prefix = dict_prefix,
+                .attached = dict_gap,
+                .max_backward = self.max_backward,
+            };
+            dict_ctx = &dict_ctx_storage;
+        }
 
         var num_commands: usize = 0;
         var num_literals: usize = 0;
@@ -2913,6 +3071,7 @@ pub const Encoder = struct {
                 self.allocator,
                 data.len,
                 self.consumed,
+                self.stream_pos,
                 ringbuffer,
                 mask,
                 quality,
@@ -2921,7 +3080,10 @@ pub const Encoder = struct {
                 distance_postfix_bits,
                 alphabet_size_limit,
                 max_distance,
+                dict_prefix,
+                dict_gap,
                 &self.h10_hasher.?,
+                dict_ctx,
                 &self.fast_dist_cache,
                 &self.fast_last_insert_len,
                 self.fast_commands.?,
@@ -2933,6 +3095,7 @@ pub const Encoder = struct {
                 self.allocator,
                 data.len,
                 self.consumed,
+                self.stream_pos,
                 ringbuffer,
                 mask,
                 quality,
@@ -2941,7 +3104,10 @@ pub const Encoder = struct {
                 distance_postfix_bits,
                 alphabet_size_limit,
                 max_distance,
+                dict_prefix,
+                dict_gap,
                 &self.h10_hasher.?,
+                dict_ctx,
                 &self.fast_dist_cache,
                 &self.fast_last_insert_len,
                 self.fast_commands.?,
@@ -2975,23 +3141,22 @@ pub const Encoder = struct {
             var mb = metablock_hq.MetaBlockHQ{};
             defer mb.deinit(self.allocator);
 
-            const literal_context_mode: context.ContextType = if (quality >= 10 and !utf8_util.brotliIsMostlyUTF8(ringbuffer, self.consumed, mask, data.len, utf8_util.MIN_UTF8_RATIO))
-                .signed
-            else
-                .utf8;
-
             try metablock_hq.buildMetaBlockHQ(
                 self.allocator,
                 ringbuffer,
                 self.consumed,
+                dict_prefix,
                 mask,
+                data.len,
                 quality,
                 self.fast_commands.?[0..num_commands],
                 &num_direct_codes,
                 &distance_postfix_bits,
                 &alphabet_size_limit,
                 max_distance,
+                if (self.options.largeWindow) constants.LARGE_MAX_DISTANCE_BITS else constants.MAX_DISTANCE_BITS,
                 literal_context_mode,
+                self.options.disableLiteralContextModeling,
                 &mb,
             );
 
@@ -2999,12 +3164,14 @@ pub const Encoder = struct {
                 self.allocator,
                 ringbuffer,
                 self.consumed,
+                dict_prefix,
                 data.len,
                 mask,
                 is_last,
                 num_direct_codes,
                 distance_postfix_bits,
                 alphabet_size_limit,
+                if (self.options.largeWindow) constants.LARGE_MAX_DISTANCE_BITS else constants.MAX_DISTANCE_BITS,
                 literal_context_mode,
                 self.fast_commands.?[0..num_commands],
                 &mb,
@@ -3035,62 +3202,62 @@ pub const Encoder = struct {
     }
 
     fn emitBlock(self: *Encoder, mlen: usize, is_last: bool) !void {
-        if (self.options.quality == 0 and self.custom_dict.len == 0 and self.attached_dict_len == 0) {
+        if (self.options.quality == 0 and self.dict_set == null and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
             try self.emitBlockFastOnePass(self.buf.items[self.consumed .. self.consumed + mlen], is_last);
             self.stream_pos += mlen;
             return;
         }
-        if (self.options.quality == 1 and self.custom_dict.len == 0 and self.attached_dict_len == 0) {
+        if (self.options.quality == 1 and self.dict_set == null and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
             try self.emitBlockFastTwoPass(self.buf.items[self.consumed .. self.consumed + mlen], is_last);
             self.stream_pos += mlen;
             return;
         }
-        if (self.options.quality == 2 and self.custom_dict.len == 0 and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
+        if (self.options.quality == 2 and self.dict_set == null and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
             try self.emitBlockQuality2(self.buf.items[self.consumed .. self.consumed + mlen], is_last);
             self.stream_pos += mlen;
             return;
         }
-        if (self.options.quality == 3 and self.custom_dict.len == 0 and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
+        if (self.options.quality == 3 and self.dict_set == null and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
             try self.emitBlockQuality3(self.buf.items[self.consumed .. self.consumed + mlen], is_last);
             self.stream_pos += mlen;
             return;
         }
-        if (self.options.quality == 4 and self.custom_dict.len == 0 and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
+        if (self.options.quality == 4 and self.dict_set == null and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
             try self.emitBlockQuality4(self.buf.items[self.consumed .. self.consumed + mlen], is_last);
             self.stream_pos += mlen;
             return;
         }
-        if (self.options.quality == 5 and self.custom_dict.len == 0 and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
+        if (self.options.quality == 5 and self.dict_set == null and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
             try self.emitBlockQuality5(self.buf.items[self.consumed .. self.consumed + mlen], is_last);
             self.stream_pos += mlen;
             return;
         }
-        if (self.options.quality == 6 and self.custom_dict.len == 0 and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
+        if (self.options.quality == 6 and self.dict_set == null and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
             try self.emitBlockQuality6(self.buf.items[self.consumed .. self.consumed + mlen], is_last);
             self.stream_pos += mlen;
             return;
         }
-        if (self.options.quality == 7 and self.custom_dict.len == 0 and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
+        if (self.options.quality == 7 and self.dict_set == null and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
             try self.emitBlockQuality7(self.buf.items[self.consumed .. self.consumed + mlen], is_last);
             self.stream_pos += mlen;
             return;
         }
-        if (self.options.quality == 8 and self.custom_dict.len == 0 and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
+        if (self.options.quality == 8 and self.dict_set == null and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
             try self.emitBlockQuality8(self.buf.items[self.consumed .. self.consumed + mlen], is_last);
             self.stream_pos += mlen;
             return;
         }
-        if (self.options.quality == 9 and self.custom_dict.len == 0 and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
+        if (self.options.quality == 9 and self.dict_set == null and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
             try self.emitBlockQuality9(self.buf.items[self.consumed .. self.consumed + mlen], is_last);
             self.stream_pos += mlen;
             return;
         }
-        if (self.options.quality == 10 and !self.options.largeWindow and self.custom_dict.len == 0 and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
+        if (self.options.quality == 10) {
             try self.emitBlockHQ(self.buf.items[self.consumed .. self.consumed + mlen], is_last, 10);
             self.stream_pos += mlen;
             return;
         }
-        if (self.options.quality == 11 and !self.options.largeWindow and self.custom_dict.len == 0 and self.attached_dict_len == 0 and self.npostfix == 0 and self.ndirect == 0) {
+        if (self.options.quality == 11) {
             try self.emitBlockHQ(self.buf.items[self.consumed .. self.consumed + mlen], is_last, 11);
             self.stream_pos += mlen;
             return;
@@ -3101,6 +3268,9 @@ pub const Encoder = struct {
 
         const start_bit_pos = self.w.pos;
         const rb_saved = self.rb;
+        const stream_pos_saved = self.stream_pos;
+        const p1_saved = self.p1;
+        const p2_saved = self.p2;
         if (try self.tryCompressed(mlen, is_last)) {
             const compressed_bits = self.w.pos - start_bit_pos;
             if (compressed_bits > mlen * 8 + 32) {
@@ -3116,6 +3286,9 @@ pub const Encoder = struct {
                 }
                 self.w.pos = start_bit_pos;
                 self.rb = rb_saved;
+                self.stream_pos = stream_pos_saved;
+                self.p1 = p1_saved;
+                self.p2 = p2_saved;
                 try self.emitStoredBlock(mlen, is_last);
                 try self.finalizeBits(true);
                 return;
@@ -3135,6 +3308,9 @@ pub const Encoder = struct {
         }
         self.w.pos = start_bit_pos;
         self.rb = rb_saved;
+        self.stream_pos = stream_pos_saved;
+        self.p1 = p1_saved;
+        self.p2 = p2_saved;
         try self.emitStoredBlock(mlen, is_last);
         try self.finalizeBits(true);
     }
@@ -3263,6 +3439,7 @@ pub const Encoder = struct {
         attached_dict_len: usize,
         stream_pos_base: usize,
         large_window: bool,
+        dict_set: ?*const dictionary_set.Set = null,
     };
 
     /// One command's planned form, mirroring the emitter's decisions in
@@ -3296,15 +3473,22 @@ pub const Encoder = struct {
         }
         if (cmd.dict) |ref| {
             const l = ref.len_code;
-            if (l < dictionary.min_word_length or l > dictionary.max_word_length) {
+            if (l < dictionary_set.MIN_WORD_LENGTH or l > dictionary_set.MAX_WORD_LENGTH) {
+                return .{ .reject = true };
+            }
+            const dict_words = if (ctx.dict_set) |s| s.wordFor(ref.dict_id) else &dictionary_set.builtin_dictionary;
+            const dict_tr = if (ctx.dict_set) |s| s.transformFor(ref.dict_id) else &dictionary_set.builtin_transform;
+            if (dict_words.size_bits_by_length[l] == 0 or ref.transform_idx >= dict_tr.num_transforms) {
                 return .{ .reject = true };
             }
             const abs_pos = ctx.stream_pos_base + out_cursor + cmd.insert_len;
             const md: u32 = @intCast(@min(abs_pos, ctx.max_backward));
-            const shift: u5 = @intCast(dictionary.size_bits_by_length[l]);
+            const shift: u5 = @intCast(dict_words.size_bits_by_length[l]);
             const address = (@as(u32, ref.transform_idx) << shift) | ref.word_idx;
-            const dist = md + 1 + @as(u32, @intCast(ctx.attached_dict_len)) + address;
-            const cc = codeFor(&copy_off, l).code;
+            const dist64 = @as(u64, md) + 1 + ctx.attached_dict_len + address;
+            if (dist64 > constants.MAX_ALLOWED_DISTANCE) return .{ .kind = .folded_literals };
+            const dist: u32 = @intCast(dist64);
+            const cc = hlmq.getCopyLengthCode(l);
             const sym = cmd_maps.explicit_sym[ic][cc];
             if (sym == 0xFFFF) return .{ .reject = true };
             const dcv = encodeCopyDistance(dist, ctx.ndirect, ctx.npostfix) orelse
@@ -3616,12 +3800,13 @@ pub const Encoder = struct {
         return null;
     }
     /// Advances a path cache by the committed effect of a priced transition.
-    fn advanceRb(rb: lz77.DistRb, win: DistWin, code: u4, dist: u32) lz77.DistRb {
+    fn advanceRb(rb: lz77.DistRb, win: DistWin, code: u4, dist: u32, push_dist: bool) lz77.DistRb {
         var out = rb;
         switch (win) {
             .implicit_last => {},
             .short_code => out.applyShort(code, dist),
-            .explicit_dist => out.push(dist),
+            // Static-dictionary references do not update the decoder cache.
+            .explicit_dist => if (push_dist) out.push(dist),
         }
         return out;
     }
@@ -3639,6 +3824,13 @@ pub const Encoder = struct {
     /// best match (`skip_len`) skip candidate search, using a
     /// long-copy shortcut: a match that long is always taken
     /// with no insert run.
+    /// Caps a match length so a copy sourced inside the attached dictionary
+    /// cannot run past its end (the decoder rejects such copies).
+    fn capDictionaryLen(from: usize, cap: usize, dict_end: usize) usize {
+        if (from >= dict_end) return cap;
+        return @min(cap, dict_end - from);
+    }
+
     fn parseOptimal(
         allocator: std.mem.Allocator,
         matcher: *lz77.Matcher,
@@ -3652,6 +3844,7 @@ pub const Encoder = struct {
         dist_limit: usize,
         max_insert: usize,
         skip_len: usize,
+        dict_end: usize,
         rb_before: lz77.DistRb,
         greedy_cmds: []const lz77.Command,
         greedy_starts: []const usize,
@@ -3789,7 +3982,7 @@ pub const Encoder = struct {
             // search. Only the longest chain candidate is considered here
             // (chain lengths were verified at this position; the seed's was
             // not, so it goes through the verified path below).
-            if (ncand_chain > 0 and cands[0].len > skip_len and cands[0].dist != 0 and cands[0].dist <= max_dist) {
+            if (ncand_chain == 1 and cands[0].len > skip_len and cands[0].dist != 0 and cands[0].dist <= max_dist) {
                 const m = cands[0];
                 const idx = p + m.len;
                 if (idx <= n) {
@@ -3824,7 +4017,7 @@ pub const Encoder = struct {
                             mdist[idx] = m.dist;
                             mins[idx] = 0;
 
-                            memo[idx] = advanceRb(path_rb, pr.win, pr.code, m.dist);
+                            memo[idx] = advanceRb(path_rb, pr.win, pr.code, m.dist, true);
                             // Only suppress the covered span when this edge
                             // actually won: suppressing on a losing edge
                             // blinds the search (seeds included) for no gain.
@@ -3930,7 +4123,7 @@ pub const Encoder = struct {
                         if (m.dist > abs_copy) continue;
                         const abs_from = abs_copy - m.dist;
                         const vlen = @min(longest, avail);
-                        const k = lz77.matchLenAt(buf, abs_copy, abs_from, vlen);
+                        const k = lz77.matchLenAt(buf, abs_copy, abs_from, capDictionaryLen(abs_from, vlen, dict_end));
                         verified = k;
                     }
                     for (lengths[0..nl]) |mlen| {
@@ -3956,7 +4149,7 @@ pub const Encoder = struct {
                             mdist[idx] = m.dist;
                             mins[idx] = @intCast(il);
 
-                            memo[idx] = advanceRb(path_rb, pr.win, pr.code, m.dist);
+                            memo[idx] = advanceRb(path_rb, pr.win, pr.code, m.dist, true);
                             // Clear any dictionary reference a previous
                             // winner recorded here; window copies carry none
                             // and reconstruction reads mdict for every copy.
@@ -4034,7 +4227,7 @@ pub const Encoder = struct {
                             {
                                 continue;
                             }
-                            const k = lz77.matchLenAt(buf, abs_copy, abs_from, avail);
+                            const k = lz77.matchLenAt(buf, abs_copy, abs_from, capDictionaryLen(abs_from, avail, dict_end));
                             if (k < lz77.MIN_MATCH) continue;
                             if (k > best) best = k;
                             var sc_lengths: [COST_PARSE_LENGTH_LADDER]usize = undefined;
@@ -4058,7 +4251,7 @@ pub const Encoder = struct {
                                     mdist[idx] = d;
                                     mins[idx] = @intCast(il);
 
-                                    memo[idx] = advanceRb(path_rb, pr.win, pr.code, d);
+                                    memo[idx] = advanceRb(path_rb, pr.win, pr.code, d, true);
                                     // Window copies carry no dictionary
                                     // reference (see chain/shortcut sites).
                                     mdict[idx] = null;
@@ -4256,7 +4449,31 @@ pub const Encoder = struct {
         var cmds: std.ArrayList(lz77.Command) = .empty;
         defer cmds.deinit(alloc);
         const search_dist = self.match_max_dist + self.dict_front_idx;
-        try lz77.compress(alloc, full, self.consumed, self.consumed + mlen, search_dist, params, &cmds, lut);
+
+        // Custom dictionaries need the generic index and a context mode that
+        // is also written to the stream, so both sides select the same words.
+        var dict_ctx_storage: custom_dictionary.DictionaryCtx = undefined;
+        var dict_ctx: ?*const custom_dictionary.DictionaryCtx = null;
+        self.dict_context_mode = null;
+        defer self.dict_context_mode = null;
+        if (self.dict_set != null) {
+            const set = self.dict_set.?;
+            const index = (try self.ensureCustomIndex()) orelse unreachable;
+            const mode = chooseContextMode(full[self.consumed .. self.consumed + mlen], self.options.quality);
+            self.dict_context_mode = mode;
+            dict_ctx_storage = .{
+                .set = set,
+                .index = index,
+                .builtin_lut = lut,
+                .context_lut = context.contextLut(mode),
+                .prefix = self.dict_front_idx,
+                .attached = self.attached_dict_len,
+                .max_backward = self.max_backward,
+            };
+            dict_ctx = &dict_ctx_storage;
+        }
+
+        try lz77.compress(alloc, full, self.consumed, self.consumed + mlen, search_dist, params, &cmds, lut, self.dict_front_idx, dict_ctx);
         if (cmds.items.len == 0) {
             return false;
         }
@@ -4286,6 +4503,7 @@ pub const Encoder = struct {
                 .attached_dict_len = self.attached_dict_len,
                 .stream_pos_base = self.stream_pos,
                 .large_window = self.options.largeWindow,
+                .dict_set = self.dict_set,
             };
             var it: usize = 0;
             while (it < iters) : (it += 1) {
@@ -4338,7 +4556,7 @@ pub const Encoder = struct {
                     }
                     break :blk from_parse;
                 };
-                var matcher = try lz77.Matcher.init(alloc, full, params);
+                var matcher = try lz77.Matcher.init(alloc, full, params, self.dict_front_idx);
                 defer matcher.deinit();
                 matcher.primeHistory(self.consumed);
                 var alt: std.ArrayList(lz77.Command) = .empty;
@@ -4357,6 +4575,7 @@ pub const Encoder = struct {
                     self.dist_alphabet_limit,
                     cost_parse_max_insert,
                     skip_len,
+                    self.dict_front_idx,
                     rb_before,
                     cmds.items,
                     greedy_starts.items,
@@ -4432,22 +4651,27 @@ pub const Encoder = struct {
                 // word length and the transform is applied on decode.
 
                 const l = ref.len_code;
-                if (l < dictionary.min_word_length or l > dictionary.max_word_length) {
+                if (l < dictionary_set.MIN_WORD_LENGTH or l > dictionary_set.MAX_WORD_LENGTH) {
+                    ok = false;
+                    break;
+                }
+                const dict_words = if (self.dict_set) |s| s.wordFor(ref.dict_id) else &dictionary_set.builtin_dictionary;
+                const dict_tr = if (self.dict_set) |s| s.transformFor(ref.dict_id) else &dictionary_set.builtin_transform;
+                if (dict_words.size_bits_by_length[l] == 0 or ref.transform_idx >= dict_tr.num_transforms) {
                     ok = false;
                     break;
                 }
                 const abs_pos = block_stream_base + out_cursor + p.insert_len;
                 const md: u32 = @intCast(@min(abs_pos, self.max_backward));
-                const shift: u5 = @intCast(dictionary.size_bits_by_length[l]);
+                const shift: u5 = @intCast(dict_words.size_bits_by_length[l]);
                 const address = (@as(u32, ref.transform_idx) << shift) | ref.word_idx;
-                const dist = md + 1 + @as(u32, @intCast(self.attached_dict_len)) + address;
-                const dc_ok =
-                    dist <= constants.MAX_ALLOWED_DISTANCE and
-                    blk: {
-                        const dcv = encodeCopyDistance(dist, self.ndirect, self.npostfix) orelse break :blk false;
-                        break :blk dcv.sym < self.dist_alphabet_limit and
-                            dcv.nbits <= constants.MAX_DISTANCE_BITS;
-                    };
+                const dist64 = @as(u64, md) + 1 + self.attached_dict_len + address;
+                const dist: u32 = if (dist64 <= constants.MAX_ALLOWED_DISTANCE) @intCast(dist64) else 0;
+                const dc_ok = dist != 0 and blk: {
+                    const dcv = encodeCopyDistance(dist, self.ndirect, self.npostfix) orelse break :blk false;
+                    break :blk dcv.sym < self.dist_alphabet_limit and
+                        dcv.nbits <= constants.MAX_DISTANCE_BITS;
+                };
                 // Keep the reference only when it beats emitting the bytes as
 
                 // literals.
@@ -4501,13 +4725,12 @@ pub const Encoder = struct {
                 p.sym = cmd_maps.implicit_sym[ic.code][cc.code];
                 p.kind = .implicit_last;
             } else {
-                if (from_dict) {
-                    // Reject matches that cannot resolve before the window fills.
-
-                    if (out_cursor + cmd.insert_len > self.max_backward) {
-                        ok = false;
-                        break;
-                    }
+                if (from_dict and out_cursor + cmd.insert_len > self.max_backward) {
+                    // Past the window the decoder's compound address no
+                    // longer matches the natural buffer distance. Fold the
+                    // copy back into literals instead of failing the block.
+                    carry_insert += p.insert_len + cmd.copy_len;
+                    continue;
                 }
                 // Prefer a distance short code when the cache reproduces this
 
@@ -5110,7 +5333,15 @@ pub const Encoder = struct {
         // One two-bit context mode per literal block type.
 
         {
-            const mode_val: u64 = if (cm) |c| @backingInt(c.mode) else 0;
+            // Dictionary selection at decode time uses this mode, so when a
+            // context-based dictionary is attached the mode used for matching
+            // must be the one written, even for context-free layouts.
+            const mode_val: u64 = if (self.dict_context_mode) |m|
+                @backingInt(m)
+            else if (cm) |c|
+                @backingInt(c.mode)
+            else
+                0;
             const ntypes: usize = if (split) |s| @intCast(s.ndistinct) else 1;
             var t: usize = 0;
             while (t < ntypes) : (t += 1) self.w.put(2, mode_val);
@@ -5573,7 +5804,7 @@ fn measureTreeBits(freqs: []const u32, alphabet: u32) struct { stored: usize, pa
 /// First quality level that pays for a cost-based parse search.
 /// Longest literal run the parse search will consider closing a match after;
 /// longer runs stay as separate literal commands as the greedy parse emits.
-const COST_PARSE_MIN_QUALITY: u32 = 10;
+const COST_PARSE_MIN_QUALITY: u32 = 9;
 const cost_parse_max_insert: usize = 0;
 const Layout = enum { plain, cm_w, split_w, combined };
 const MAX_ALPHABET_SCRATCH = 704;
@@ -5612,6 +5843,10 @@ fn clusterContexts(
         count += 1;
     }
     if (count == 0) {
+        // No context carries any literal: emit one empty tree and an
+        // all-zero map so callers never read uninitialized entries.
+        @memset(&lit_tree_freq[0], 0);
+        @memset(cmap, 0);
         ntrees_out.* = 1;
         return;
     }
@@ -5863,9 +6098,8 @@ pub fn maxCompressedSize(input_size: usize) usize {
     if (input_size == 0) return 2;
     const num_large_blocks = input_size >> 14;
     const overhead = 2 + 4 * num_large_blocks + 4;
-    const result = input_size +% overhead;
-    if (result < input_size) return 0;
-    return result;
+    // Saturate instead of wrapping: callers use this as an allocation bound.
+    return input_size +| overhead;
 }
 /// Compress a complete byte slice in one call with default options.
 pub fn compress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
@@ -6486,4 +6720,43 @@ test "higher qualities do not blow up structured input" {
     const worst_top = @max(sizes[10], sizes[11]);
     const best_mid = @min(sizes[5], sizes[9]);
     try testing.expect(worst_top * 10 <= best_mid * 12);
+}
+
+fn testCustomStaticSet(allocator: std.mem.Allocator) !dictionary_set.Set {
+    const word_list = try allocator.alloc(dictionary_set.Dictionary, 1);
+    word_list[0] = dictionary_set.Dictionary.init(@splat(0), &.{});
+    return .{
+        .allocator = allocator,
+        .initialized = true,
+        .num_dictionaries = 1,
+        .words = word_list,
+    };
+}
+
+test "shared dictionary attach is all-or-nothing on conflicting static dictionaries" {
+    const allocator = testing.allocator;
+    var first = shared_dict.SharedDictionary.init(allocator);
+    defer first.deinit();
+    first.set = try testCustomStaticSet(allocator);
+    try testing.expect(first.attach(.raw, "alpha-prefix"));
+
+    var second = shared_dict.SharedDictionary.init(allocator);
+    defer second.deinit();
+    second.set = try testCustomStaticSet(allocator);
+    try testing.expect(second.attach(.raw, "bravo-prefix"));
+
+    var enc = Encoder.init(allocator, .{});
+    defer enc.deinit();
+    try testing.expect(enc.attachSharedDictionary(&first));
+    const front = enc.dict_front_idx;
+    const total = enc.attached_dict_len;
+    try testing.expectEqualStrings("alpha-prefix", enc.buf.items[0..front]);
+
+    // The second set carries a different custom static dictionary. Its prefix
+    // chunk must not be appended before the conflict is detected.
+    try testing.expect(!enc.attachSharedDictionary(&second));
+    try testing.expectEqual(front, enc.dict_front_idx);
+    try testing.expectEqual(total, enc.attached_dict_len);
+    try testing.expect(enc.dict_set == &first.set);
+    try testing.expectEqualStrings("alpha-prefix", enc.buf.items[0..front]);
 }
