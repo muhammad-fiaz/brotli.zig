@@ -33,16 +33,16 @@ pub const CompressionOptions = struct {
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `quality` | `u32` | `11` | Compression level from `0` (fastest) to `11` (deepest match search). Higher levels increase effort but do not guarantee smaller output; see the compatibility notes in this guide. |
+| `quality` | `u32` | `11` | Compression level from `0` (fastest) to `11` (deepest match search). Values above `11` are clamped. Qualities `0..2` ignore `largeWindow`. |
 | `lgWin` | `u32` | `22` | Base-2 logarithm of the sliding window size (`10..24`, or up to `30` if `largeWindow = true`). Max backward reference distance is `(1 << lgWin) - 16`. |
 | `mode` | `Mode` | `.generic` | Text-analysis tune: `.generic`, `.text`, or `.font`. |
-| `lgBlock` | `u32` | `0` | Base-2 logarithm of the input block size (`16..24`, or `0` for default). |
+| `lgBlock` | `u32` | `0` | Base-2 logarithm of the input block size (`10..24`, capped at the window size, or `0` for default). |
 | `disableLiteralContextModeling` | `bool` | `false` | When `true`, disables second-order literal context modeling for faster encoding. |
-| `sizeHint` | `usize` | `0` | Estimated uncompressed size; allows the encoder to tune block sizes and progress counters. |
+| `sizeHint` | `usize` | `0` | Advisory uncompressed size used for progress reporting. Compression does not depend on it. |
 | `largeWindow` | `bool` | `false` | Enables Large Window Brotli extension (RFC 7932 section 9.1 large window mode up to LGWIN 30). |
 | `nPostfix` | `u32` | `0` | Number of postfix bits for distance coding (`0..3`). Clamped to `constants.MAX_NPOSTFIX`. |
 | `nDirect` | `u32` | `0` | Number of direct distance codes (`0..120`). Clamped to `15 << nPostfix`. |
-| `customDictionary` | `?[]const u8` | `null` | Pre-attached raw dictionary for small-payload compression. |
+| `customDictionary` | `?[]const u8` | `null` | Pre-attached raw dictionary. The encoder copies it into its history buffer; decoders must attach identical bytes. |
 | `sharedDictionary` | `?*const SharedDictionary` | `null` | Compound dictionary container holding up to 15 prefix chunks. |
 | `progress` | `?ProgressCallback` | `null` | Optional callback invoked as chunks are compressed. |
 | `progressCtx` | `?*anyopaque` | `null` | User-defined context pointer passed to `progress`. |

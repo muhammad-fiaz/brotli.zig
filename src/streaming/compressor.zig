@@ -52,50 +52,60 @@ pub const StreamingCompressor = struct {
         return self.inner.attachSharedDictionary(dict);
     }
 
+    fn checkUsable(self: *StreamingCompressor) !void {
+        if (self.err) |e| return e;
+    }
+
+    /// Drains pending compressed bytes to `writer`, releasing the internal
+    /// queue once the write succeeds. A writer failure latches the compressor:
+    /// bytes may have been partially written, so the stream cannot be resumed.
+    fn drainTo(self: *StreamingCompressor, writer: *std.Io.Writer) !void {
+        const n = self.inner.out.items.len - self.inner.out_pos;
+        if (n == 0) return;
+        writer.writeAll(self.inner.out.items[self.inner.out_pos..]) catch |e| {
+            self.err = e;
+            return e;
+        };
+        self.inner.out.clearRetainingCapacity();
+        self.inner.out_pos = 0;
+    }
+
     /// Streams an input chunk directly into a `std.Io.Writer`.
     pub fn write(self: *StreamingCompressor, chunk: []const u8, writer: *std.Io.Writer) !void {
+        try self.checkUsable();
         self.inner.compressStream(.process, chunk) catch |e| {
             self.err = e;
             return e;
         };
-        const n = self.inner.out.items.len - self.inner.out_pos;
-        if (n > 0) {
-            try writer.writeAll(self.inner.out.items[self.inner.out_pos..]);
-            self.inner.out_pos = self.inner.out.items.len;
-        }
+        try self.drainTo(writer);
     }
 
     /// Flushes pending input directly into a `std.Io.Writer`.
     pub fn flush(self: *StreamingCompressor, writer: *std.Io.Writer) !void {
+        try self.checkUsable();
         self.inner.compressStream(.flush, null) catch |e| {
             self.err = e;
             return e;
         };
-        const n = self.inner.out.items.len - self.inner.out_pos;
-        if (n > 0) {
-            try writer.writeAll(self.inner.out.items[self.inner.out_pos..]);
-            self.inner.out_pos = self.inner.out.items.len;
-        }
+        try self.drainTo(writer);
     }
 
     /// Finishes the stream, writing the final meta-block directly to `std.Io.Writer`.
     pub fn finish(self: *StreamingCompressor, writer: *std.Io.Writer) !void {
+        try self.checkUsable();
         if (!self.inner.isFinished()) {
             self.inner.compressStream(.finish, null) catch |e| {
                 self.err = e;
                 return e;
             };
         }
-        const n = self.inner.out.items.len - self.inner.out_pos;
-        if (n > 0) {
-            try writer.writeAll(self.inner.out.items[self.inner.out_pos..]);
-            self.inner.out_pos = self.inner.out.items.len;
-        }
+        try self.drainTo(writer);
     }
 
     /// Memory API: pushes one input chunk, returning any newly compressed bytes.
     /// The caller owns the returned slice.
     pub fn process(self: *StreamingCompressor, chunk: []const u8) ![]u8 {
+        try self.checkUsable();
         self.inner.compressStream(.process, chunk) catch |e| {
             self.err = e;
             return e;
@@ -105,6 +115,7 @@ pub const StreamingCompressor = struct {
 
     /// Memory API: flushes pending input into complete blocks and returns the slice.
     pub fn flushAlloc(self: *StreamingCompressor) ![]u8 {
+        try self.checkUsable();
         self.inner.compressStream(.flush, null) catch |e| {
             self.err = e;
             return e;
@@ -114,6 +125,7 @@ pub const StreamingCompressor = struct {
 
     /// Memory API: finishes the stream and returns the final compressed bytes.
     pub fn finishAlloc(self: *StreamingCompressor) ![]u8 {
+        try self.checkUsable();
         if (!self.inner.isFinished()) {
             self.inner.compressStream(.finish, null) catch |e| {
                 self.err = e;
@@ -125,6 +137,7 @@ pub const StreamingCompressor = struct {
 
     /// Emits a metadata metablock (RFC 7932 section 9.2) carrying `payload`.
     pub fn emitMetadata(self: *StreamingCompressor, payload: []const u8) ![]u8 {
+        try self.checkUsable();
         self.inner.compressStream(.emit_metadata, payload) catch |e| {
             self.err = e;
             return e;
@@ -135,6 +148,17 @@ pub const StreamingCompressor = struct {
     /// Returns true if the compression stream is complete and closed.
     pub fn isFinished(self: *const StreamingCompressor) bool {
         return self.inner.isFinished();
+    }
+
+    /// Returns true if an operation failed; the compressor must be reset
+    /// before it can be used again.
+    pub fn hasError(self: *const StreamingCompressor) bool {
+        return self.err != null;
+    }
+
+    /// Returns the latched error of the last failed operation, if any.
+    pub fn lastError(self: *const StreamingCompressor) ?anyerror {
+        return self.err;
     }
 
     fn drain(self: *StreamingCompressor) ![]u8 {
@@ -238,4 +262,14 @@ test "StreamingCompressor attachSharedDictionary" {
     const tail = try sc.finishAlloc();
     defer testing.allocator.free(tail);
     try testing.expect(sc.isFinished());
+}
+
+test "StreamingCompressor rejects work after finish" {
+    var sc = StreamingCompressor.init(testing.allocator, .{ .quality = 5 });
+    defer sc.deinit();
+    const tail = try sc.finishAlloc();
+    defer testing.allocator.free(tail);
+    try testing.expect(sc.isFinished());
+    try testing.expectError(error.InvalidStreamingState, sc.process("late"));
+    try testing.expectError(error.InvalidStreamingState, sc.finishAlloc());
 }

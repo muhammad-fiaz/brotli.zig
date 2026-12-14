@@ -10,6 +10,7 @@ const Command = hlmq.Command;
 const h2bt = @import("hash_to_binary_tree.zig");
 const BackwardMatch = h2bt.BackwardMatch;
 const literal_cost_mod = @import("literal_cost.zig");
+const custom_dictionary = @import("custom_dictionary.zig");
 
 pub const BROTLI_MAX_EFFECTIVE_DISTANCE_ALPHABET_SIZE: usize = 544;
 pub const kInfinity: f32 = 1.7e38;
@@ -225,7 +226,14 @@ inline fn updateZopfliNode(
     cost: f32,
 ) void {
     const next = &nodes[pos + len];
-    next.length = @intCast(len | ((len + 9 - len_code) << 25));
+    // The format packs the copy length in 25 bits and the difference between
+    // the dictionary word length and the produced copy length in the top 7
+    // bits. Producers must not hand us values outside that range; a wrapped
+    // delta would make the decoder reconstruct the wrong dictionary word.
+    const modifier = @as(i64, @intCast(len)) + 9 - @as(i64, @intCast(len_code));
+    std.debug.assert(len <= 0x1FFFFFF);
+    std.debug.assert(modifier >= 0 and modifier <= 0x7F);
+    next.length = @intCast(len | (@as(usize, @intCast(modifier)) << 25));
     next.distance = @intCast(dist);
     next.dcode_insert_length = @intCast((short_code << 27) | (pos - start_pos));
     next.u.cost = cost;
@@ -293,7 +301,7 @@ fn computeMinimumCopyLength(
 }
 
 fn computeDistanceShortcut(
-    block_start: usize,
+    stream_base: usize,
     pos: usize,
     max_backward_limit: usize,
     gap: usize,
@@ -304,7 +312,7 @@ fn computeDistanceShortcut(
     const dist = nodes[pos].copyDistance();
     if (pos == 0) {
         return 0;
-    } else if (dist + c_len <= block_start + pos + gap and
+    } else if (dist + c_len <= stream_base + pos + gap and
         dist <= max_backward_limit + gap and
         nodes[pos].distanceCode() > 0)
     {
@@ -338,7 +346,7 @@ fn computeDistanceCache(
 }
 
 fn evaluateNode(
-    block_start: usize,
+    stream_base: usize,
     pos: usize,
     max_backward_limit: usize,
     gap: usize,
@@ -348,7 +356,7 @@ fn evaluateNode(
     nodes: []ZopfliNode,
 ) void {
     const node_cost = nodes[pos].u.cost;
-    nodes[pos].u.shortcut = computeDistanceShortcut(block_start, pos, max_backward_limit, gap, nodes);
+    nodes[pos].u.shortcut = computeDistanceShortcut(stream_base, pos, max_backward_limit, gap, nodes);
     if (node_cost <= model.getLiteralCosts(0, pos)) {
         var posdata: PosData = undefined;
         posdata.pos = pos;
@@ -361,6 +369,7 @@ fn evaluateNode(
 
 fn updateNodes(
     num_bytes: usize,
+    stream_base: usize,
     block_start: usize,
     pos: usize,
     ringbuffer: []const u8,
@@ -368,7 +377,9 @@ fn updateNodes(
     quality: u32,
     num_direct_distance_codes: usize,
     distance_postfix_bits: usize,
+    prefix: usize,
     max_backward_limit: usize,
+    gap: usize,
     starting_dist_cache: []const i32,
     matches: []const BackwardMatch,
     model: *const ZopfliCostModel,
@@ -377,15 +388,18 @@ fn updateNodes(
 ) usize {
     const cur_ix = block_start + pos;
     const cur_ix_masked = cur_ix & ringbuffer_mask;
-    const max_distance = @min(cur_ix, max_backward_limit);
-    const dictionary_start = @min(cur_ix, max_backward_limit);
+    // The ring buffer may have been rebased by `compact`, so buffer positions
+    // are not stream positions; `stream_base` is the absolute output position
+    // of the metablock start.
+    const stream_ix = stream_base + pos;
+    const max_distance = @min(stream_ix, max_backward_limit);
+    const dictionary_start = max_distance + gap;
     const max_len = num_bytes - pos;
     const max_zopfli_len: usize = if (quality <= 10) 150 else 325;
     const max_iters: usize = if (quality <= 10) 1 else 5;
     var result: usize = 0;
-    const gap: usize = 0; // no compound dict attached
 
-    evaluateNode(block_start, pos, max_backward_limit, gap, starting_dist_cache, model, queue, nodes);
+    evaluateNode(stream_base, pos, max_backward_limit, gap, starting_dist_cache, model, queue, nodes);
 
     const min_len = blk: {
         const posdata = queue.at(0);
@@ -413,17 +427,23 @@ fn updateNodes(
             var len: usize = 0;
             if (cur_ix_masked + best_len > ringbuffer_mask) break;
             const continuation = ringbuffer[cur_ix_masked + best_len];
-            if (backward > dictionary_start + gap) continue;
-            if (backward <= max_distance) {
-                if (prev_ix >= cur_ix) continue;
-                const prev_masked = prev_ix & ringbuffer_mask;
-                if (prev_masked + best_len > ringbuffer_mask or continuation != ringbuffer[prev_masked + best_len]) {
-                    continue;
-                }
-                len = h2bt.findMatchLengthWithLimit(ringbuffer[prev_masked..], ringbuffer[cur_ix_masked..], max_len);
-            } else {
+            if (backward > dictionary_start) continue;
+            // The ring buffer carries the attached dictionary in front of the
+            // stream, so any distance within the buffer is copyable here.
+            if (backward > cur_ix) continue;
+            // Once the output exceeds the window, the decoder's compound
+            // address no longer matches the natural buffer distance, so a
+            // dictionary-sourced copy can not be expressed faithfully.
+            if (prev_ix < prefix and stream_ix > max_backward_limit) continue;
+            const prev_masked = prev_ix & ringbuffer_mask;
+            if (prev_masked + best_len > ringbuffer_mask or continuation != ringbuffer[prev_masked + best_len]) {
                 continue;
             }
+            // A copy sourced inside the attached dictionary may not run past
+            // its end; the decoder copies compound bytes verbatim.
+            var cap = max_len;
+            if (prev_ix < prefix) cap = @min(cap, prefix - prev_ix);
+            len = h2bt.findMatchLengthWithLimit(ringbuffer[prev_masked..], ringbuffer[cur_ix_masked..], cap);
 
             const dist_cost = base_cost + model.getDistanceCost(j);
             var l = best_len + 1;
@@ -446,7 +466,7 @@ fn updateNodes(
         var len = min_len;
         for (matches) |match| {
             const dist = match.distance;
-            const is_dictionary_match = (dist > dictionary_start + gap);
+            const is_dictionary_match = (dist > dictionary_start);
             const dist_code = dist + 16 - 1;
             var dist_symbol: u16 = undefined;
             var distextra: u32 = undefined;
@@ -461,7 +481,16 @@ fn updateNodes(
             const dist_cost = base_cost + @as(f32, @floatFromInt(distnumextra)) +
                 model.getDistanceCost(dist_symbol & 0x3FF);
 
-            const max_match_len = match.length();
+            var max_match_len = match.length();
+            if (!is_dictionary_match) {
+                const src = cur_ix - dist;
+                if (src < prefix) {
+                    // See the distance-cache loop: past the window the
+                    // compound address diverges from the buffer distance.
+                    if (stream_ix > max_backward_limit) continue;
+                    max_match_len = @min(max_match_len, prefix - src);
+                }
+            }
             if (len < max_match_len and (is_dictionary_match or max_match_len > max_zopfli_len)) {
                 len = max_match_len;
             }
@@ -481,6 +510,54 @@ fn updateNodes(
     return result;
 }
 
+/// Merges custom-dictionary matches into a hasher's match list.
+///
+/// The binary-tree hasher always searches the RFC dictionary. When the
+/// literal context selects a custom word/transform pair, those RFC matches
+/// are not decodable at this position, so they are dropped and a match from
+/// the selected custom dictionary is appended instead.
+fn augmentDictionaryMatches(
+    dictionary: ?*const custom_dictionary.DictionaryCtx,
+    ringbuffer: []const u8,
+    ringbuffer_mask: usize,
+    cur_ix: usize,
+    /// Absolute output position of `cur_ix`.
+    stream_pos: usize,
+    max_length: usize,
+    max_backward_limit: usize,
+    max_distance: usize,
+    matches: []BackwardMatch,
+    num_matches: usize,
+) usize {
+    const dc = dictionary orelse return num_matches;
+    // Context bytes are stream-relative; positions before the dictionary
+    // prefix hold dictionary bytes, never output history.
+    const p1: u8 = if (cur_ix >= dc.prefix + 1) ringbuffer[(cur_ix - 1) & ringbuffer_mask] else 0;
+    const p2: u8 = if (cur_ix >= dc.prefix + 2) ringbuffer[(cur_ix - 2) & ringbuffer_mask] else 0;
+    const dict_id = custom_dictionary.dictionaryId(dc.set, p1, p2, dc.context_lut);
+    if (custom_dictionary.isBuiltinPair(dc.set, dict_id)) return num_matches;
+
+    const dictionary_start = @min(stream_pos, max_backward_limit) + dc.attached;
+    var total: usize = 0;
+    for (matches[0..num_matches]) |m| {
+        if (m.distance <= dictionary_start) {
+            matches[total] = m;
+            total += 1;
+        }
+    }
+    if (dc.find(ringbuffer[cur_ix & ringbuffer_mask ..], stream_pos, p1, p2, 4, max_length, max_distance)) |f| {
+        if (total < matches.len) {
+            matches[total] = BackwardMatch.initDictionaryMatch(
+                f.distance,
+                f.match_len,
+                f.candidate.len_code,
+            );
+            total += 1;
+        }
+    }
+    return total;
+}
+
 fn computeShortestPathFromNodes(num_bytes: usize, nodes: []ZopfliNode) usize {
     var index = num_bytes;
     var num_commands: usize = 0;
@@ -497,13 +574,15 @@ fn computeShortestPathFromNodes(num_bytes: usize, nodes: []ZopfliNode) usize {
 
 pub fn zopfliCreateCommands(
     num_bytes: usize,
-    block_start: usize,
+    /// Absolute output position of the metablock start.
+    stream_base: usize,
     nodes: []const ZopfliNode,
     dist_cache: []i32,
     last_insert_len: *usize,
     num_direct_distance_codes: usize,
     distance_postfix_bits: usize,
     lgwin: u5,
+    gap: usize,
     commands: []Command,
     num_commands: *usize,
     num_literals: *usize,
@@ -512,7 +591,6 @@ pub fn zopfliCreateCommands(
     var pos: usize = 0;
     var offset = nodes[0].u.next;
     var i: usize = 0;
-    const gap: usize = 0;
 
     while (offset != std.math.maxInt(u32)) : (i += 1) {
         const next = &nodes[pos + offset];
@@ -527,8 +605,9 @@ pub fn zopfliCreateCommands(
         {
             const distance = next.copyDistance();
             const len_code = next.lengthCode();
-            const dictionary_start = @min(block_start + pos, max_backward_limit);
-            const is_dictionary = (distance > dictionary_start + gap);
+            const stream_pos = stream_base + pos;
+            const dictionary_start = @min(stream_pos, max_backward_limit) + gap;
+            const is_dictionary = (distance > dictionary_start);
             const dist_code = next.distanceCode();
             commands[num_commands.* + i].init(
                 insert_length,
@@ -558,6 +637,8 @@ pub fn createZopfliBackwardReferences(
     allocator: std.mem.Allocator,
     num_bytes: usize,
     position: usize,
+    /// Absolute output position of `position`.
+    stream_base: usize,
     ringbuffer: []const u8,
     ringbuffer_mask: usize,
     quality: u32,
@@ -566,7 +647,10 @@ pub fn createZopfliBackwardReferences(
     distance_postfix_bits: usize,
     alphabet_size_limit: u32,
     max_distance: usize,
+    prefix: usize,
+    gap: usize,
     hasher: *h2bt.HashToBinaryTree(17, 64, 128),
+    dictionary: ?*const custom_dictionary.DictionaryCtx,
     dist_cache: []i32,
     last_insert_len: *usize,
     commands: []Command,
@@ -593,23 +677,35 @@ pub fn createZopfliBackwardReferences(
     var queue = StartPosQueue.init();
     const max_backward_limit = (@as(usize, 1) << lgwin) - 16;
     const max_zopfli_len: usize = if (quality <= 10) 150 else 325;
-    const gap: usize = 0;
 
     var i: usize = 0;
     while (i + 3 < num_bytes) : (i += 1) {
         const pos = position + i;
-        const cur_max_distance = @min(pos, max_backward_limit);
-        const dictionary_start = @min(pos, max_backward_limit);
-        const num_found_matches = hasher.findAllMatches(
+        const stream_pos = stream_base + i;
+        const dictionary_start = @min(stream_pos, max_backward_limit) + gap;
+        const cur_max_distance = @min(pos, dictionary_start);
+        const num_found_matches = augmentDictionaryMatches(
+            dictionary,
             ringbuffer,
             ringbuffer_mask,
             pos,
+            stream_pos,
             num_bytes - i,
-            cur_max_distance,
-            dictionary_start + gap,
+            max_backward_limit,
             max_distance,
-            quality,
             &matches,
+            hasher.findAllMatches(
+                ringbuffer,
+                ringbuffer_mask,
+                pos,
+                num_bytes - i,
+                cur_max_distance,
+                dictionary_start,
+                max_distance,
+                quality,
+                &matches,
+                true,
+            ),
         );
 
         var cur_matches = matches[0..num_found_matches];
@@ -620,6 +716,7 @@ pub fn createZopfliBackwardReferences(
 
         var skip = updateNodes(
             num_bytes,
+            stream_base,
             position,
             i,
             ringbuffer,
@@ -627,7 +724,9 @@ pub fn createZopfliBackwardReferences(
             quality,
             num_direct_distance_codes,
             distance_postfix_bits,
+            prefix,
             max_backward_limit,
+            gap,
             dist_cache,
             cur_matches,
             &model,
@@ -644,7 +743,7 @@ pub fn createZopfliBackwardReferences(
             while (skip > 0) : (skip -= 1) {
                 i += 1;
                 if (i + 3 >= num_bytes) break;
-                evaluateNode(position, i, max_backward_limit, gap, dist_cache, &model, &queue, nodes);
+                evaluateNode(stream_base, i, max_backward_limit, gap, dist_cache, &model, &queue, nodes);
             }
         }
     }
@@ -652,13 +751,14 @@ pub fn createZopfliBackwardReferences(
     _ = computeShortestPathFromNodes(num_bytes, nodes);
     zopfliCreateCommands(
         num_bytes,
-        position,
+        stream_base,
         nodes,
         dist_cache,
         last_insert_len,
         num_direct_distance_codes,
         distance_postfix_bits,
         lgwin,
+        gap,
         commands,
         num_commands,
         num_literals,
@@ -668,12 +768,16 @@ pub fn createZopfliBackwardReferences(
 fn zopfliIterate(
     num_bytes: usize,
     position: usize,
+    /// Absolute output position of `position`.
+    stream_base: usize,
     ringbuffer: []const u8,
     ringbuffer_mask: usize,
     quality: u32,
     num_direct_distance_codes: usize,
     distance_postfix_bits: usize,
     lgwin: u5,
+    prefix: usize,
+    gap: usize,
     dist_cache: []const i32,
     model: *const ZopfliCostModel,
     num_matches: []const u32,
@@ -686,13 +790,13 @@ fn zopfliIterate(
     var cur_match_pos: usize = 0;
     nodes[0].length = 0;
     nodes[0].u.cost = 0;
-    const gap: usize = 0;
 
     var i: usize = 0;
     while (i + 3 < num_bytes) : (i += 1) {
         const n_m = num_matches[i];
         var skip = updateNodes(
             num_bytes,
+            stream_base,
             position,
             i,
             ringbuffer,
@@ -700,7 +804,9 @@ fn zopfliIterate(
             quality,
             num_direct_distance_codes,
             distance_postfix_bits,
+            prefix,
             max_backward_limit,
+            gap,
             dist_cache,
             matches[cur_match_pos .. cur_match_pos + n_m],
             model,
@@ -717,7 +823,7 @@ fn zopfliIterate(
             while (skip > 0) : (skip -= 1) {
                 i += 1;
                 if (i + 3 >= num_bytes) break;
-                evaluateNode(position, i, max_backward_limit, gap, dist_cache, model, &queue, nodes);
+                evaluateNode(stream_base, i, max_backward_limit, gap, dist_cache, model, &queue, nodes);
                 cur_match_pos += num_matches[i];
             }
         }
@@ -729,6 +835,8 @@ pub fn createHqZopfliBackwardReferences(
     allocator: std.mem.Allocator,
     num_bytes: usize,
     position: usize,
+    /// Absolute output position of `position`.
+    stream_base: usize,
     ringbuffer: []const u8,
     ringbuffer_mask: usize,
     quality: u32,
@@ -737,7 +845,10 @@ pub fn createHqZopfliBackwardReferences(
     distance_postfix_bits: usize,
     alphabet_size_limit: u32,
     max_distance: usize,
+    prefix: usize,
+    gap: usize,
     hasher: *h2bt.HashToBinaryTree(17, 64, 128),
+    dictionary: ?*const custom_dictionary.DictionaryCtx,
     dist_cache: []i32,
     last_insert_len: *usize,
     commands: []Command,
@@ -758,29 +869,41 @@ pub fn createHqZopfliBackwardReferences(
         position;
 
     var cur_match_pos: usize = 0;
-    const gap: usize = 0;
 
     var i: usize = 0;
     while (i + 3 < num_bytes) : (i += 1) {
         const pos = position + i;
-        const cur_max_distance = @min(pos, max_backward_limit);
-        const dictionary_start = @min(pos, max_backward_limit);
+        const stream_pos = stream_base + i;
+        const dictionary_start = @min(stream_pos, max_backward_limit) + gap;
+        const cur_max_distance = @min(pos, dictionary_start);
         const max_length = num_bytes - i;
 
         try matches_list.ensureUnusedCapacity(allocator, h2bt.MAX_NUM_MATCHES_H10 + 64);
         const start_idx = matches_list.items.len;
         matches_list.appendNTimesAssumeCapacity(BackwardMatch{}, h2bt.MAX_NUM_MATCHES_H10 + 64);
 
-        const num_found_matches = hasher.findAllMatches(
+        const num_found_matches = augmentDictionaryMatches(
+            dictionary,
             ringbuffer,
             ringbuffer_mask,
             pos,
+            stream_pos,
             max_length,
-            cur_max_distance,
-            dictionary_start + gap,
+            max_backward_limit,
             max_distance,
-            quality,
             matches_list.items[start_idx..],
+            hasher.findAllMatches(
+                ringbuffer,
+                ringbuffer_mask,
+                pos,
+                max_length,
+                cur_max_distance,
+                dictionary_start,
+                max_distance,
+                quality,
+                matches_list.items[start_idx..],
+                true,
+            ),
         );
         matches_list.shrinkRetainingCapacity(start_idx + num_found_matches);
 
@@ -835,12 +958,15 @@ pub fn createHqZopfliBackwardReferences(
         _ = zopfliIterate(
             num_bytes,
             position,
+            stream_base,
             ringbuffer,
             ringbuffer_mask,
             quality,
             num_direct_distance_codes,
             distance_postfix_bits,
             lgwin,
+            prefix,
+            gap,
             dist_cache,
             &model,
             num_matches,
@@ -849,13 +975,14 @@ pub fn createHqZopfliBackwardReferences(
         );
         zopfliCreateCommands(
             num_bytes,
-            position,
+            stream_base,
             nodes,
             dist_cache,
             last_insert_len,
             num_direct_distance_codes,
             distance_postfix_bits,
             lgwin,
+            gap,
             commands,
             num_commands,
             num_literals,

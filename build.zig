@@ -59,6 +59,11 @@ pub fn build(b: *std.Build) void {
     };
 
     const run_all = b.step("run-all-examples", "Run all examples");
+    const build_examples = b.step("examples", "Build all examples without running them");
+
+    // Examples that touch shared files (sample.txt / sample.br) must not run
+    // concurrently under `run-all-examples`, so that chain is sequential.
+    var previous_run: ?*std.Build.Step = null;
 
     inline for (examples) |example| {
         const run_step = b.step(
@@ -77,10 +82,16 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
+        build_examples.dependOn(&exe.step);
 
         const run_exe = b.addRunArtifact(exe);
         run_step.dependOn(&run_exe.step);
-        run_all.dependOn(&run_exe.step);
         run_exe.step.dependOn(&lib.step);
+
+        const run_all_exe = b.addRunArtifact(exe);
+        run_all_exe.step.dependOn(&lib.step);
+        run_all.dependOn(&run_all_exe.step);
+        if (previous_run) |prev| run_all_exe.step.dependOn(prev);
+        previous_run = &run_all_exe.step;
     }
 }

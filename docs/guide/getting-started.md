@@ -8,11 +8,11 @@ description: Get up and running with brotli.zig in minutes.
 brotli.zig is a complete native Zig implementation of [Brotli](https://www.brotli.org/) compression (RFC 7932). No C bindings, no external dependencies - just Zig.
 
 ::: warning Version Requirement
-This library targets **Zig 0.17.0** (required). Download from [ziglang.org](https://ziglang.org/download/).
+This library targets **Zig 0.17.1** (required). Download from [ziglang.org](https://ziglang.org/download/).
 
 | Zig Version | Status |
 |---|---|
-| 0.17.0 | Supported - required for this library |
+| 0.17.1 | Supported - required for this library |
 :::
 
 ## Quick Start
@@ -21,7 +21,7 @@ Add brotli.zig to your `build.zig.zon`:
 
 ```zig
 .brotli = .{
-    .url = "https://github.com/muhammad-fiaz/brotli.zig/archive/refs/tags/0.0.7.tar.gz",
+    .url = "https://github.com/muhammad-fiaz/brotli.zig/archive/refs/tags/0.0.8.tar.gz",
     .hash = "...",  // use zig fetch --save to get the hash
 },
 ```
@@ -116,7 +116,7 @@ var in: []const u8 = compressed;
 var out_buf: [65536]u8 = undefined;
 var avail: []u8 = &out_buf;
 var total: u64 = 0;
-_ = try dec.decompressStream(&in, &avail, &total);
+_ = dec.decompressStream(&in, &avail, &total);
 ```
 
 Or use the chunk facades:

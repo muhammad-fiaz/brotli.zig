@@ -12,47 +12,53 @@ heap and decompresses two consecutive streams through it by calling
 ## Client Code
 
 ```zig
+//! Reusing one Compressor and one Decompressor across independent streams:
+//! `compress`/`decompress` reset per-stream state while keeping allocated
+//! buffers, so no allocation churn occurs between payloads.
+
 const std = @import("std");
 const brotli = @import("brotli");
 
-const empty_stream = [_]u8{0x06};
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
-fn runOne(decoder: *brotli.Decoder, data: []const u8) !usize {
-    decoder.resetForNewStream();
-    var input: []const u8 = data;
-    var out: [64]u8 = undefined;
-    var avail: []u8 = &out;
-    var total: u64 = 0;
-    switch (decoder.decompressStream(&input, &avail, &total)) {
-        .success => {},
-        else => return error.StreamFailed,
-    }
-    return @intCast(total);
-}
-
-pub fn main() !void {
-    var gpa = std.heap.DebugAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const decoder = try allocator.create(brotli.Decoder);
-    defer allocator.destroy(decoder);
-    decoder.* = brotli.Decoder.init(allocator, .{});
+    var encoder = brotli.Compressor.init(allocator, .{ .quality = 5 });
+    defer encoder.deinit();
+    var decoder = brotli.Decompressor.init(allocator, .{});
     defer decoder.deinit();
 
-    const first = try runOne(decoder, &empty_stream);
-    const second = try runOne(decoder, &empty_stream);
-    std.debug.print(
-        "two streams on one context: {d}, {d} bytes\n",
-        .{ first, second },
-    );
+    const payloads = [_][]const u8{
+        "Reusable contexts avoid allocation churn: initialize once, compress many streams. " ++
+            "Reusable contexts avoid allocation churn: initialize once, compress many streams.",
+        "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. " ++
+            "The quick brown fox jumps over the lazy dog.",
+        "Brotli window management keeps history in a bounded ring buffer; " ++
+            "Brotli window management keeps history in a bounded ring buffer.",
+    };
+
+    for (payloads, 0..) |payload, i| {
+        // Each call starts a fresh stream on the same context.
+        const compressed = try encoder.compress(payload);
+        defer allocator.free(compressed);
+        const restored = try decoder.decompress(compressed);
+        defer allocator.free(restored);
+
+        std.debug.print("stream {d}: {d} -> {d} bytes; match {s}\n", .{
+            i,
+            payload.len,
+            compressed.len,
+            if (std.mem.eql(u8, payload, restored)) "OK" else "MISMATCH",
+        });
+    }
 }
 ```
 
 ## Output
 
 ```text
-two streams on one context: 0, 0 bytes
+stream 0: 163 -> 73 bytes; match OK
+stream 1: 134 -> 51 bytes; match OK
+stream 2: 129 -> 61 bytes; match OK
 ```
 
 ## Explanation

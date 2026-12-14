@@ -6,7 +6,7 @@ titleTemplate: Brotli Compression in Pure Zig
 hero:
   name: brotli.zig
   text: Native Zig Brotli Codec
-  tagline: "A complete, from-scratch Zig implementation of Brotli (RFC 7932). No C bindings, no dependencies. One-shot and streaming compression and decompression, custom dictionaries, progress callbacks, and full encoder parameter control for Zig 0.17.0+."
+  tagline: "A complete, from-scratch Zig implementation of Brotli (RFC 7932). No C bindings, no dependencies. One-shot and streaming compression and decompression, custom dictionaries, progress callbacks, and full encoder parameter control for Zig 0.17.1+."
   actions:
     - theme: brand
       text: Get Started
@@ -37,10 +37,10 @@ features:
 
 Add `brotli.zig` to your project using `zig fetch`:
 
-### For Zig 0.17.0+ (Latest Release 0.0.7)
+### For Zig 0.17.1+ (Latest Release 0.0.8)
 
 ```bash
-zig fetch --save https://github.com/muhammad-fiaz/brotli.zig/archive/refs/tags/0.0.7.tar.gz
+zig fetch --save https://github.com/muhammad-fiaz/brotli.zig/archive/refs/tags/0.0.8.tar.gz
 ```
 
 ### For Latest Development (Main Branch)

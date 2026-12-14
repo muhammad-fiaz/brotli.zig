@@ -48,15 +48,20 @@ Hand the codec real endpoints and let it move bytes between them. The caller
 keeps ownership of both.
 
 ```zig
+var compressed_storage: [4096]u8 = undefined;
 var reader = std.Io.Reader.fixed(input);
-var writer = std.Io.Writer.fixed(&out_buffer);
+var writer = std.Io.Writer.fixed(&compressed_storage);
 try brotli.compressStream(allocator, &reader, &writer, .{ .quality = 9 });
 try writer.flush();
 
-var comp_reader = std.Io.Reader.fixed(writer.buffered());
-var out_writer = std.Io.Writer.fixed(&decompressed);
+const piped = writer.buffered();
+const out_buffer = try allocator.alloc(u8, input.len + 64);
+defer allocator.free(out_buffer);
+var comp_reader = std.Io.Reader.fixed(piped);
+var out_writer = std.Io.Writer.fixed(out_buffer);
 try brotli.decompressStream(allocator, &comp_reader, &out_writer, .{});
 try out_writer.flush();
+// out_writer.buffered() holds the decompressed bytes
 ```
 
 Neither call assumes a single read or write transfers everything: partial
@@ -89,9 +94,9 @@ try decompressor.feed(chunk);
 const n = try decompressor.take(&out_buffer);
 ```
 
-When a call reports that it needs more input, keep calling it: the decoder may
-still hold buffered bytes that have not been consumed yet. Poll until
-`isFinished()` is true and `take` returns zero.
+Keep calling `take` until it returns zero: the decoder may still hold buffered
+bytes that have not been consumed yet. Call `endInput()` after the last chunk
+so an incomplete stream reports `error.TruncatedInput` instead of stalling.
 
 ## Ownership summary
 

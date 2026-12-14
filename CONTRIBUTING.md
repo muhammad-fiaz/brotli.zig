@@ -17,7 +17,7 @@ Thank you for your interest in contributing to brotli.zig!
 
 ### Prerequisites
 
-- Zig 0.17.0 or later
+- Zig 0.17.1 or later
 
 ### Building
 

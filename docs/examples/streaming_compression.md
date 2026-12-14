@@ -12,6 +12,10 @@ chunks through `StreamingCompressor`, collects output slices, then calls
 ## Client Code
 
 ```zig
+//! Streaming compression: process a large input in fixed chunks with a
+//! progress callback, then finish the stream. Demonstrates the incremental
+//! facade used for files larger than memory or network streaming.
+
 const std = @import("std");
 const brotli = @import("brotli");
 
@@ -30,6 +34,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
+
+    var prng = std.Random.DefaultPrng.init(0xC0FFEE);
+    const words = [_][]const u8{
+        "the ",    "quick ",     "brown ",       "fox ",    "jumps ",
+        "over ",   "lazy ",      "dog ",         "brotli ", "zig ",
+        "native ", "streaming ", "compression ",
+    };
 
     var sc = brotli.StreamingCompressor.init(allocator, .{
         .quality = 9,
@@ -51,6 +62,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const total_input: usize = 4 * 1024 * 1024;
 
     while (fed < total_input) {
+        // Fill the chunk with pseudo-text.
+        var i: usize = 0;
+        while (i < chunk.len) {
+            const w = words[prng.random().intRangeLessThan(usize, 0, words.len)];
+            const n = @min(w.len, chunk.len - i);
+            @memcpy(chunk[i..][0..n], w[0..n]);
+            i += n;
+        }
         const piece = try sc.process(chunk);
         defer allocator.free(piece);
         try compressed.appendSlice(allocator, piece);
@@ -61,16 +80,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer allocator.free(tail);
     try compressed.appendSlice(allocator, tail);
 
+    // Verify the round trip through our own decoder.
     const decoded = try brotli.decompress(allocator, compressed.items);
     defer allocator.free(decoded);
 
     std.debug.print(
-        "streamed {d} bytes -> {d} compressed ({d:.1}%); "
-        ++ "round trip {s}\n",
-        .{ total_input, compressed.items.len,
-           @as(f64, @floatFromInt(compressed.items.len)) * 100.0 /
-           @as(f64, @floatFromInt(total_input)),
-           if (decoded.len == total_input) "OK" else "MISMATCH" },
+        "streamed {d} bytes -> {d} compressed ({d:.1}%); round trip {s}\n",
+        .{
+            total_input,
+            compressed.items.len,
+            @as(f64, @floatFromInt(compressed.items.len)) * 100.0 / @as(f64, @floatFromInt(total_input)),
+            if (decoded.len == total_input) "OK" else "MISMATCH",
+        },
     );
 }
 ```
@@ -78,7 +99,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 ## Output
 
 ```text
-streamed 4194304 bytes -> 685280 bytes (16.3%); round trip OK
+streamed 4194304 bytes -> 574128 compressed (13.7%); round trip OK
 ```
 
 ## Explanation

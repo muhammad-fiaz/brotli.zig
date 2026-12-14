@@ -1169,16 +1169,26 @@ pub fn buildMetaBlockHQ(
     allocator: std.mem.Allocator,
     ringbuffer: []const u8,
     pos: usize,
+    /// Dictionary bytes at the front of `ringbuffer` (not part of the output).
+    prefix: usize,
     mask: usize,
+    /// Number of input bytes in this metablock.
+    length: usize,
     quality: u32,
     cmds: []Command,
     num_direct_codes: *usize,
     distance_postfix_bits: *usize,
     alphabet_size_limit: *u32,
     max_distance: usize,
+    max_distance_bits: u32,
     literal_context_mode: context_mod.ContextType,
+    disable_literal_context_modeling: bool,
     mb: *MetaBlockHQ,
 ) !void {
+    // Tiny metablocks pay more for headers than they gain from tuning: keep
+    // the configured distance parameters and a single literal context.
+    const small_input = length < 512;
+
     // 1. Distance parameter optimization
     const orig_direct = num_direct_codes.*;
     const orig_postfix = distance_postfix_bits.*;
@@ -1187,48 +1197,64 @@ pub fn buildMetaBlockHQ(
     var best_dist_cost: f64 = 1e99;
     var tmp_dist: HistogramDistance = undefined;
 
-    var ndirect_msb: usize = 0;
-    var check_orig: bool = true;
-    var npostfix: usize = 0;
-    while (npostfix <= 3) : (npostfix += 1) {
-        while (ndirect_msb < 16) : (ndirect_msb += 1) {
-            const ndirect = ndirect_msb << @intCast(npostfix);
-            if (npostfix == orig_postfix and ndirect == orig_direct) {
-                check_orig = false;
+    if (!small_input) {
+        var ndirect_msb: usize = 0;
+        var check_orig: bool = true;
+        var npostfix: usize = 0;
+        while (npostfix <= 3) : (npostfix += 1) {
+            while (ndirect_msb < 16) : (ndirect_msb += 1) {
+                const ndirect = ndirect_msb << @intCast(npostfix);
+                if (npostfix == orig_postfix and ndirect == orig_direct) {
+                    check_orig = false;
+                }
+                var dist_cost: f64 = undefined;
+                const skip = !computeDistanceCost(
+                    cmds,
+                    orig_direct,
+                    orig_postfix,
+                    ndirect,
+                    npostfix,
+                    max_distance,
+                    &dist_cost,
+                    &tmp_dist,
+                );
+                if (skip or dist_cost > best_dist_cost) {
+                    break;
+                }
+                best_dist_cost = dist_cost;
+                best_direct = ndirect;
+                best_postfix = npostfix;
             }
-            var dist_cost: f64 = undefined;
-            const skip = !computeDistanceCost(
-                cmds,
-                orig_direct,
-                orig_postfix,
-                ndirect,
-                npostfix,
-                max_distance,
-                &dist_cost,
-                &tmp_dist,
-            );
-            if (skip or dist_cost > best_dist_cost) {
-                break;
-            }
-            best_dist_cost = dist_cost;
-            best_direct = ndirect;
-            best_postfix = npostfix;
+            if (ndirect_msb > 0) ndirect_msb -= 1;
+            ndirect_msb /= 2;
         }
-        if (ndirect_msb > 0) ndirect_msb -= 1;
-        ndirect_msb /= 2;
-    }
-    if (check_orig) {
-        var dist_cost: f64 = undefined;
-        _ = computeDistanceCost(cmds, orig_direct, orig_postfix, orig_direct, orig_postfix, max_distance, &dist_cost, &tmp_dist);
-        if (dist_cost < best_dist_cost) {
-            best_direct = orig_direct;
-            best_postfix = orig_postfix;
+        if (check_orig) {
+            var dist_cost: f64 = undefined;
+            _ = computeDistanceCost(cmds, orig_direct, orig_postfix, orig_direct, orig_postfix, max_distance, &dist_cost, &tmp_dist);
+            if (dist_cost < best_dist_cost) {
+                best_direct = orig_direct;
+                best_postfix = orig_postfix;
+            }
         }
     }
 
     num_direct_codes.* = best_direct;
     distance_postfix_bits.* = best_postfix;
-    alphabet_size_limit.* = constants.distanceAlphabetSize(@intCast(best_postfix), @intCast(best_direct), constants.MAX_DISTANCE_BITS);
+    {
+        // The decoder derives its alphabet width from the stream header; the
+        // limit additionally bounds distances by MAX_ALLOWED_DISTANCE.
+        const alphabet_max = constants.distanceAlphabetSize(
+            @intCast(best_postfix),
+            @intCast(best_direct),
+            max_distance_bits,
+        );
+        const limit = constants.calculateDistanceCodeLimit(
+            constants.MAX_ALLOWED_DISTANCE,
+            @intCast(best_postfix),
+            @intCast(best_direct),
+        ).max_alphabet_size;
+        alphabet_size_limit.* = @min(alphabet_max, limit);
+    }
     recomputeDistancePrefixes(cmds, orig_direct, orig_postfix, best_direct, best_postfix);
 
     // 2. Block splitting
@@ -1260,8 +1286,11 @@ pub fn buildMetaBlockHQ(
 
     {
         var cur_pos = pos;
-        var prev_byte: u8 = if (pos > 0) ringbuffer[(pos - 1) & mask] else 0;
-        var prev_byte2: u8 = if (pos > 1) ringbuffer[(pos - 2) & mask] else 0;
+        // Context bytes are stream-relative: the attached dictionary in front
+        // of the stream is not part of the decoded output, so the decoder
+        // treats the first two output positions as preceded by zeros.
+        var prev_byte: u8 = if (pos -| prefix >= 1) ringbuffer[(pos - 1) & mask] else 0;
+        var prev_byte2: u8 = if (pos -| prefix >= 2) ringbuffer[(pos - 2) & mask] else 0;
 
         var lit_block_idx: usize = 0;
         var lit_block_rem = if (mb.literal_split.num_blocks > 0) mb.literal_split.lengths.items[0] else 0;
@@ -1296,8 +1325,9 @@ pub fn buildMetaBlockHQ(
             }
             cur_pos += cmd.copyLen();
             if (cmd.copyLen() > 0) {
-                prev_byte2 = ringbuffer[(cur_pos - 2) & mask];
-                prev_byte = ringbuffer[(cur_pos - 1) & mask];
+                const stream_pos = cur_pos -| prefix;
+                prev_byte = if (stream_pos >= 1) ringbuffer[(cur_pos - 1) & mask] else 0;
+                prev_byte2 = if (stream_pos >= 2) ringbuffer[(cur_pos - 2) & mask] else 0;
                 if (cmd.cmd_prefix_ >= 128) {
                     if (dist_block_rem == 0 and dist_block_idx + 1 < mb.distance_split.num_blocks) {
                         dist_block_idx += 1;
@@ -1308,6 +1338,23 @@ pub fn buildMetaBlockHQ(
                     const dist_ctx = commandDistanceContext(&cmd);
                     raw_distance_histograms[(@as(usize, dist_type) << 2) + dist_ctx].add(cmd.dist_prefix_ & 0x3FF);
                 }
+            }
+        }
+    }
+
+    if (disable_literal_context_modeling or small_input) {
+        // Fold every context into context 0 so clustering yields one tree per
+        // literal block type and the context map stays trivial.
+        var bt: usize = 0;
+        while (bt < mb.literal_split.num_types) : (bt += 1) {
+            const base = bt << 6;
+            var c: usize = 1;
+            while (c < 64) : (c += 1) {
+                for (0..256) |k| {
+                    raw_literal_histograms[base].data_[k] += raw_literal_histograms[base + c].data_[k];
+                }
+                raw_literal_histograms[base].total_count_ += raw_literal_histograms[base + c].total_count_;
+                raw_literal_histograms[base + c].clear();
             }
         }
     }
@@ -1356,12 +1403,15 @@ pub fn storeMetaBlockHQ(
     allocator: std.mem.Allocator,
     input: []const u8,
     start_pos: usize,
+    /// Dictionary bytes at the front of `input` (not part of the output).
+    prefix: usize,
     length: usize,
     mask: usize,
     is_last: bool,
     num_direct_codes: usize,
     distance_postfix_bits: usize,
     num_distance_symbols: usize,
+    max_distance_bits: u32,
     literal_context_mode: context_mod.ContextType,
     commands: []const Command,
     mb: *const MetaBlockHQ,
@@ -1461,12 +1511,18 @@ pub fn storeMetaBlockHQ(
             storage,
         );
     }
+    const distance_alphabet_size = constants.distanceAlphabetSize(
+        @intCast(distance_postfix_bits),
+        @intCast(num_direct_codes),
+        max_distance_bits,
+    );
+    std.debug.assert(num_distance_symbols <= distance_alphabet_size);
     for (0..mb.num_distance_histograms) |i| {
         const ix = i * 544;
         metablock_fast.buildAndStoreHuffmanTree(
             &mb.distance_histograms[i].data_,
             544,
-            num_distance_symbols,
+            distance_alphabet_size,
             &tree,
             dist_depths[ix .. ix + 544],
             dist_bits[ix .. ix + 544],
@@ -1477,8 +1533,8 @@ pub fn storeMetaBlockHQ(
 
     // Emit commands, literals, and distances
     var cur_pos = start_pos;
-    var prev_byte: u8 = if (start_pos > 0) input[(start_pos - 1) & mask] else 0;
-    var prev_byte2: u8 = if (start_pos > 1) input[(start_pos - 2) & mask] else 0;
+    var prev_byte: u8 = if (start_pos -| prefix >= 1) input[(start_pos - 1) & mask] else 0;
+    var prev_byte2: u8 = if (start_pos -| prefix >= 2) input[(start_pos - 2) & mask] else 0;
 
     for (commands) |cmd| {
         cmd_enc.storeSymbol(cmd.cmd_prefix_, storage_ix, storage);
@@ -1494,8 +1550,9 @@ pub fn storeMetaBlockHQ(
         }
         cur_pos += cmd.copyLen();
         if (cmd.copyLen() > 0) {
-            prev_byte2 = input[(cur_pos - 2) & mask];
-            prev_byte = input[(cur_pos - 1) & mask];
+            const stream_pos = cur_pos -| prefix;
+            prev_byte = if (stream_pos >= 1) input[(cur_pos - 1) & mask] else 0;
+            prev_byte2 = if (stream_pos >= 2) input[(cur_pos - 2) & mask] else 0;
             if (cmd.cmd_prefix_ >= 128) {
                 const dist_ctx = commandDistanceContext(&cmd);
                 dist_enc.storeSymbolWithContext(cmd.dist_prefix_ & 0x3FF, dist_ctx, mb.distance_context_map, storage_ix, storage, 2);

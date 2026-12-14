@@ -23,6 +23,8 @@ const std = @import("std");
 
 pub const constants = @import("common/constants.zig");
 pub const context = @import("common/context.zig");
+pub const dictionary_set = @import("common/dictionary_set.zig");
+pub const custom_dictionary = @import("compress/custom_dictionary.zig");
 pub const transform = @import("common/transform.zig");
 pub const Dictionary = @import("dictionary/dictionary.zig");
 pub const BitReader = @import("bitstream/bit_reader.zig").BitReader;
@@ -57,13 +59,13 @@ pub const prefix_ranges = @import("common/prefix_ranges.zig");
 // Library and Specification Versions
 
 /// Native Brotli library release version.
-pub const version = "0.0.7";
-pub const version_number: u32 = 0 * 100 * 100 + 0 * 100 + 7;
+pub const version = "0.0.8";
+pub const version_number: u32 = 0 * 100 * 100 + 0 * 100 + 8;
 pub const versionNumberValue: u32 = version_number;
 
-/// Brotli format specification version implemented (RFC 7932 / v1.2.0).
-pub const spec_version = "1.2.0";
-pub const spec_version_number: u32 = 1 * 100 * 100 + 2 * 100 + 0;
+/// Brotli format specification version implemented (RFC 7932 / v1.2.1).
+pub const spec_version = "1.2.1";
+pub const spec_version_number: u32 = 1 * 100 * 100 + 2 * 100 + 1;
 pub const specVersion = spec_version;
 pub const specVersionNumber = spec_version_number;
 
@@ -122,8 +124,10 @@ pub const Error = error{
     NeedsMoreInput,
     NeedsMoreOutput,
     BrotliCompressionError,
+    BrotliCompressionFailed,
     BrotliDecompressionError,
     BrotliStreamError,
+    UnexpectedSuccess,
 };
 
 /// Diagnostic wrapper providing status inspectability for decoder operations.
@@ -251,11 +255,11 @@ test {
 }
 
 test "facade version accessors" {
-    try testing.expectEqualStrings("0.0.7", version);
+    try testing.expectEqualStrings("0.0.8", version);
     try testing.expectEqualStrings(version, versionString());
-    try testing.expectEqual(@as(u32, 7), versionNumber());
-    try testing.expectEqualStrings("1.2.0", specVersion);
-    try testing.expectEqual(@as(u32, 10200), specVersionNumber);
+    try testing.expectEqual(@as(u32, 8), versionNumber());
+    try testing.expectEqualStrings("1.2.1", specVersion);
+    try testing.expectEqual(@as(u32, 10201), specVersionNumber);
 }
 
 test "facade delegation round trip" {
@@ -872,7 +876,7 @@ test "Decompressor resource limit enforcement" {
     const err = decompressWithOptions(allocator, compressed, .{
         .maxOutputSize = 100,
     });
-    try testing.expectError(error.ResourceLimitExceeded, err);
+    try testing.expectError(error.OutputLimitExceeded, err);
 
     const err2 = decompressWithOptions(allocator, compressed, .{
         .ringBufferSizeLimit = 1024,
@@ -1126,6 +1130,51 @@ test "shared dictionary compression and decompression round trip" {
     defer allocator.free(decompressed);
 
     try testing.expectEqualStrings(payload, decompressed);
+}
+
+test "large expanded transform does not overflow the command delta" {
+    const allocator = testing.allocator;
+    var serialized: std.ArrayList(u8) = .empty;
+    defer serialized.deinit(allocator);
+
+    try serialized.appendSlice(allocator, &.{ 0x91, 0x00, 0x00 }); // magic, no prefix
+    try serialized.append(allocator, 1); // one word list
+    var bits: [28]u8 = @splat(0);
+    bits[0] = 1; // two 4-byte words
+    try serialized.appendSlice(allocator, &bits);
+    try serialized.appendSlice(allocator, "dataDATA");
+    try serialized.append(allocator, 1); // one transform list
+    try serialized.appendSlice(allocator, &.{ 1, 2 }); // prefix/suffix table: 513 bytes
+    try serialized.append(allocator, 255);
+    try serialized.appendNTimes(allocator, 'A', 255);
+    try serialized.append(allocator, 255);
+    try serialized.appendNTimes(allocator, 'B', 255);
+    try serialized.append(allocator, 0);
+    try serialized.append(allocator, 1); // one transform
+    try serialized.appendSlice(allocator, &.{ 0, 0, 1 }); // A*255 + word + B*255
+    try serialized.append(allocator, 1); // one dictionary
+    try serialized.append(allocator, 0); // words index
+    try serialized.append(allocator, 0); // transforms index
+    try serialized.append(allocator, 0); // no context
+
+    var dict = SharedDictionary.init(allocator);
+    defer dict.deinit();
+    try testing.expect(dict.attach(.serialized, serialized.items));
+
+    var word: [255 + 4 + 255]u8 = undefined;
+    @memset(word[0..255], 'A');
+    @memcpy(word[255..259], "data");
+    @memset(word[259..], 'B');
+    var payload: [3 * word.len]u8 = undefined;
+    for (0..3) |i| @memcpy(payload[i * word.len ..][0..word.len], &word);
+
+    for ([_]u8{ 9, 10, 11 }) |quality| {
+        const compressed = try compressWithSharedDictionary(allocator, &payload, &dict, .{ .quality = quality });
+        defer allocator.free(compressed);
+        const decompressed = try decompressWithSharedDictionary(allocator, compressed, &dict, .{});
+        defer allocator.free(decompressed);
+        try testing.expectEqualSlices(u8, &payload, decompressed);
+    }
 }
 
 test "streaming compressor and decompressor 1-byte end-to-end" {
@@ -1497,9 +1546,10 @@ test "regression: tiny output buffers never corrupt decode state" {
     }
 }
 
-test "contract: a dictionary is borrowed for the lifetime of the instance" {
-    // `attachDictionary` stores the caller's slice; it must not copy, must not
-    // free it, and must stay usable for every subsequent operation.
+test "contract: a dictionary survives reuse and is required to decode" {
+    // `attachDictionary` stores the caller's slice; the instance must not free
+    // it, and every subsequent operation on that instance - including the
+    // one-shot helpers, which reset internal state - must keep using it.
     const allocator = testing.allocator;
 
     var dict: [64]u8 = undefined;
@@ -1521,20 +1571,23 @@ test "contract: a dictionary is borrowed for the lifetime of the instance" {
     }
     try testing.expect(still_borrowed);
 
-    // Mutating the borrowed buffer afterwards must not be a use-after-free and
-    // must not corrupt the decoder side of a round trip.
-    dict[0] = 'z';
-    const decoded = try decompress(allocator, first);
-    defer allocator.free(decoded);
-    try testing.expectEqualSlices(u8, payload, decoded);
-
-    // Decoding with the same borrowed dictionary reproduces the payload.
+    // Decoding with the same borrowed dictionary reproduces the payload, and
+    // a reset between streams does not drop the attachment.
     var dec = Decompressor.init(allocator, .{});
     defer dec.deinit();
     try testing.expect(dec.attachDictionary(&dict));
     const via_dict = try dec.decompress(first);
     defer allocator.free(via_dict);
     try testing.expectEqualSlices(u8, payload, via_dict);
+
+    const again = try dec.decompress(first);
+    defer allocator.free(again);
+    try testing.expectEqualSlices(u8, payload, again);
+
+    // The one-shot helper with explicit options is the stateless equivalent.
+    const via_options = try decompressWithOptions(allocator, first, .{ .customDictionary = &dict });
+    defer allocator.free(via_options);
+    try testing.expectEqualSlices(u8, payload, via_options);
 }
 
 test "contract: instances are reusable across success and failure" {
@@ -1723,4 +1776,193 @@ test "contract: empty input round-trips and allocated output is owned by the cal
     allocator.free(one);
     allocator.free(two);
     allocator.free(three);
+}
+
+test "large input with many history rebases round trips" {
+    // Small blocks force the sliding history buffer to compact thousands of
+    // times on a multi-megabyte input. Matcher tables keeping pre-rebase
+    // positions used to underflow once the buffer was shifted; every block
+    // after that must still be searched from a consistent coordinate space.
+    const allocator = testing.allocator;
+    const size: usize = 6 * 1024 * 1024;
+    const input = try allocator.alloc(u8, size);
+    defer allocator.free(input);
+    const pattern = "the quick brown fox jumps over the lazy dog ";
+    for (input, 0..) |*b, i| b.* = pattern[i % pattern.len];
+
+    const compressed = try compressWithOptions(allocator, input, .{
+        .quality = 2,
+        .lgBlock = 10,
+    });
+    defer allocator.free(compressed);
+    const decoded = try decompress(allocator, compressed);
+    defer allocator.free(decoded);
+    try testing.expectEqualSlices(u8, input, decoded);
+}
+
+test "high quality small window round trips across history rebases" {
+    // With a small window the sliding history buffer is rebased to the start
+    // of a metablock. HQ matching must keep using stream positions across
+    // that rebase: buffer coordinates used to collapse the dictionary bound
+    // to zero, misclassifying ordinary matches as dictionary references and
+    // dropping distance-cache updates the decoder still performs.
+    const allocator = testing.allocator;
+    const size: usize = 200_000;
+    const input = try allocator.alloc(u8, size);
+    defer allocator.free(input);
+    var prng = std.Random.DefaultPrng.init(0x5EED);
+    const words = [_][]const u8{
+        "the ",   "quick ",  "brown ",  "fox ",      "jumps ",  "over ",
+        "lazy ",  "dog ",    "brotli ", "zig ",      "window ", "history ",
+        "match ", "stream ", "buffer ", "distance ",
+    };
+    var filled: usize = 0;
+    while (filled < size - 16) {
+        const w = words[prng.random().intRangeLessThan(usize, 0, words.len)];
+        @memcpy(input[filled..][0..w.len], w);
+        filled += w.len;
+    }
+    @memset(input[filled..], 'x');
+
+    for ([_]u32{ 10, 11 }) |q| {
+        try expectRoundTrip(input, .{ .quality = q, .lgWin = 10 });
+    }
+}
+
+test "dictionary references never overrun the dictionary" {
+    // A copy sourced inside an attached dictionary must be capped at the
+    // dictionary's end: the decoder copies compound bytes verbatim and rejects
+    // a length that runs past it. Repetitive payloads invite exactly that.
+    const allocator = testing.allocator;
+    const dict = "xyzxyzxyzxyz";
+    var payload: [1200]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = "xyz"[i % 3];
+
+    for ([_]u32{ 2, 5, 9, 10, 11 }) |q| {
+        const compressed = try compressWithOptions(allocator, &payload, .{
+            .quality = q,
+            .customDictionary = dict,
+        });
+        defer allocator.free(compressed);
+        const decoded = try decompressWithOptions(allocator, compressed, .{
+            .customDictionary = dict,
+        });
+        defer allocator.free(decoded);
+        try testing.expectEqualSlices(u8, &payload, decoded);
+    }
+}
+
+test "high-quality context is reusable across different input sizes" {
+    // The binary-tree workspace is sized per stream; reusing a context for a
+    // larger payload must re-create it rather than index past the old forest.
+    const allocator = testing.allocator;
+    var enc = Compressor.init(allocator, .{ .quality = 11 });
+    defer enc.deinit();
+
+    const small = "tiny";
+    const large = try allocator.alloc(u8, 200_000);
+    defer allocator.free(large);
+    for (large, 0..) |*b, i| b.* = @truncate(i % 251);
+
+    const a = try enc.compress(small);
+    defer allocator.free(a);
+    const b = try enc.compress(large);
+    defer allocator.free(b);
+
+    const da = try decompress(allocator, a);
+    defer allocator.free(da);
+    const db = try decompress(allocator, b);
+    defer allocator.free(db);
+    try testing.expectEqualStrings(small, da);
+    try testing.expectEqualSlices(u8, large, db);
+}
+
+test "reset with options re-attaches the named dictionary" {
+    const allocator = testing.allocator;
+    const dict = "shared dictionary bytes for the reset contract";
+    const payload = "shared dictionary bytes";
+
+    const compressed = try compressWithOptions(allocator, payload, .{ .quality = 9, .customDictionary = dict });
+    defer allocator.free(compressed);
+
+    var dec = Decompressor.init(allocator, .{});
+    defer dec.deinit();
+    // Warm up on an unrelated stream first so the decoder is not uninited.
+    const plain = try compress(allocator, "warm up");
+    defer allocator.free(plain);
+    const warm = try dec.decompress(plain);
+    defer allocator.free(warm);
+
+    dec.reset(.{ .customDictionary = dict });
+    var out_buf: [128]u8 = undefined;
+    var in: []const u8 = compressed;
+    var avail: []u8 = &out_buf;
+    var total: u64 = 0;
+    try testing.expectEqual(DecodeResult.success, dec.decompressStream(&in, &avail, &total));
+    try testing.expectEqualStrings(payload, out_buf[0..@intCast(total)]);
+}
+
+fn hexBytes(comptime hex: []const u8) [hex.len / 2]u8 {
+    @setEvalBranchQuota(10000);
+    var out: [hex.len / 2]u8 = undefined;
+    for (0..out.len) |i| {
+        out[i] = std.fmt.parseInt(u8, hex[i * 2 .. i * 2 + 2], 16) catch unreachable;
+    }
+    return out;
+}
+
+// Serialized shared dictionary with custom word and transform lists (83
+// bytes) and a stream produced by the upstream Brotli 1.2.1 encoder with it
+// attached. The upstream format support is experimental, but the payload and
+// stream are a faithful golden vector for our decoder.
+const golden_serialized_dict = hexBytes(
+    "910000010001000001000000000000000000000000000000000000000000000068656c6c6f776f726c6462726f746c697a676e61746976657a67010500012001210004020002020a02020001000b0101000000",
+);
+const golden_serialized_stream = hexBytes(
+    "1b9f05f8056a9bd37acea396c44324843494832c62614270c10c44df26e2566f71bcf592af658c9ac9",
+);
+const golden_serialized_payload = blk: {
+    var s: []const u8 = "";
+    for (0..40) |_| s = s ++ "hello world brotli native zig! code ";
+    break :blk s;
+};
+
+test "reference stream with serialized shared dictionary decodes" {
+    var shared = SharedDictionary.init(testing.allocator);
+    defer shared.deinit();
+    try testing.expect(shared.attach(.serialized, &golden_serialized_dict));
+    try testing.expect(shared.hasCustomDictionary());
+
+    const decoded = try decompressWithSharedDictionary(
+        testing.allocator,
+        &golden_serialized_stream,
+        &shared,
+        .{},
+    );
+    defer testing.allocator.free(decoded);
+    try testing.expectEqualSlices(u8, golden_serialized_payload, decoded);
+}
+
+test "serialized shared dictionary round trips through our codec" {
+    var shared = SharedDictionary.init(testing.allocator);
+    defer shared.deinit();
+    try testing.expect(shared.attach(.serialized, &golden_serialized_dict));
+
+    for ([_]u32{ 5, 9, 11 }) |q| {
+        const compressed = try compressWithSharedDictionary(
+            testing.allocator,
+            golden_serialized_payload,
+            &shared,
+            .{ .quality = q },
+        );
+        defer testing.allocator.free(compressed);
+        const decoded = try decompressWithSharedDictionary(
+            testing.allocator,
+            compressed,
+            &shared,
+            .{},
+        );
+        defer testing.allocator.free(decoded);
+        try testing.expectEqualSlices(u8, golden_serialized_payload, decoded);
+    }
 }
