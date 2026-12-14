@@ -22,7 +22,7 @@ const MAX_SIZE_BITS: u8 = 15;
 /// Magic bytes of the serialized shared dictionary format.
 const MAGIC = [2]u8{ 0x91, 0x00 };
 const NUM_ENCODED_LENGTHS = MAX_WORD_LENGTH - MIN_WORD_LENGTH + 1;
-pub const NUM_TRANSFORM_TYPES: u8 = @intFromEnum(transform.TransformType.shift_all) + 1;
+pub const NUM_TRANSFORM_TYPES: u8 = @backingInt(transform.TransformType.shift_all) + 1;
 
 /// One dictionary word list (RFC or custom).
 pub const Dictionary = struct {
@@ -91,12 +91,12 @@ pub const Transform = struct {
 
         var wlen: i32 = @intCast(word.len);
         var wi: usize = 0;
-        if (tt <= @intFromEnum(transform.TransformType.omit_last_9)) {
+        if (tt <= @backingInt(transform.TransformType.omit_last_9)) {
             wlen -= tt;
-        } else if (tt >= @intFromEnum(transform.TransformType.omit_first_1) and
-            tt <= @intFromEnum(transform.TransformType.omit_first_9))
+        } else if (tt >= @backingInt(transform.TransformType.omit_first_1) and
+            tt <= @backingInt(transform.TransformType.omit_first_9))
         {
-            const skip: usize = tt - (@intFromEnum(transform.TransformType.omit_first_1) - 1);
+            const skip: usize = tt - (@backingInt(transform.TransformType.omit_first_1) - 1);
             wi += skip;
             wlen -= @intCast(skip);
         }
@@ -513,8 +513,8 @@ fn parseTransformList(allocator: std.mem.Allocator, encoded: []const u8, pos: *u
         if (prefix_id >= self.prefix_suffix_map.len) return error.InvalidDictionary;
         if (tt >= NUM_TRANSFORM_TYPES) return error.InvalidDictionary;
         if (suffix_id >= self.prefix_suffix_map.len) return error.InvalidDictionary;
-        if (tt == @intFromEnum(transform.TransformType.shift_first) or
-            tt == @intFromEnum(transform.TransformType.shift_all))
+        if (tt == @backingInt(transform.TransformType.shift_first) or
+            tt == @backingInt(transform.TransformType.shift_all))
         {
             has_params = true;
         }
@@ -526,8 +526,8 @@ fn parseTransformList(allocator: std.mem.Allocator, encoded: []const u8, pos: *u
         i = 0;
         while (i < num_transforms) : (i += 1) {
             const tt = self.typeId(i);
-            if (tt != @intFromEnum(transform.TransformType.shift_first) and
-                tt != @intFromEnum(transform.TransformType.shift_all))
+            if (tt != @backingInt(transform.TransformType.shift_first) and
+                tt != @backingInt(transform.TransformType.shift_all))
             {
                 if (self.params.?[i * 2] != 0 or self.params.?[i * 2 + 1] != 0) {
                     return error.InvalidDictionary;
@@ -541,7 +541,7 @@ fn parseTransformList(allocator: std.mem.Allocator, encoded: []const u8, pos: *u
     i = 0;
     while (i < num_transforms) : (i += 1) {
         const tt = self.typeId(i);
-        if (tt > @intFromEnum(transform.TransformType.omit_last_9)) continue;
+        if (tt > @backingInt(transform.TransformType.omit_last_9)) continue;
         const prefix = prefixOfTransform(&self, i);
         const suffix = suffixOfTransform(&self, i);
         if (prefix.len == 0 and suffix.len == 0 and self.cut_off[tt] == -1) {
@@ -648,7 +648,7 @@ test "shift transforms use the word length, not buffer capacity" {
         .prefix_suffix = &[_]u8{0},
         .prefix_suffix_map = &[_]u16{0},
         .num_transforms = 1,
-        .transforms = &[_]u8{ 0, @intFromEnum(transform.TransformType.shift_all), 0 },
+        .transforms = &[_]u8{ 0, @backingInt(transform.TransformType.shift_all), 0 },
         .params = &[_]u8{ 1, 0 },
     };
     var dst: [64]u8 = undefined;
@@ -680,7 +680,7 @@ test "max-size transform output fits encoder and decoder scratch slack" {
         .prefix_suffix = &prefix_suffix,
         .prefix_suffix_map = &[_]u16{ 0, 256, 512 },
         .num_transforms = 1,
-        .transforms = &[_]u8{ 0, @intFromEnum(transform.TransformType.identity), 1 },
+        .transforms = &[_]u8{ 0, @backingInt(transform.TransformType.identity), 1 },
     };
     var word: [MAX_WORD_LENGTH]u8 = undefined;
     @memset(&word, 'x');

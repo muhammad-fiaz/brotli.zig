@@ -172,7 +172,7 @@ pub const Index = struct {
             const address: usize = (@as(usize, e.transform_idx) << shift) | e.word_idx;
             if (base + 1 + address > max_distance) continue;
             const word = words.data[words.offsets_by_length[e.len] +
-                @as(u32, e.word_idx) * @as(u32, e.len)..][0..e.len];
+                @as(u32, e.word_idx) * @as(u32, e.len) ..][0..e.len];
             const out_len = tr.apply(&scratch, word, e.transform_idx);
             // A dictionary reference reproduces the *whole* transformed word:
             // the decoder derives the output length from the transform, not
@@ -207,13 +207,14 @@ pub const Index = struct {
     }
 };
 
-
 /// Dictionary id the decoder will select for the literal context preceding a
 /// reference (0 when the set is not context based).
 pub fn dictionaryId(set: *const dset.Set, p1: u8, p2: u8, context_lut: []const u8) usize {
     if (!set.context_based) return 0;
-    return set.context_map[@as(usize, context_lut[p1]) |
-        @as(usize, context_lut[256 + @as(usize, p2)])];
+    return set.context_map[
+        @as(usize, context_lut[p1]) |
+            @as(usize, context_lut[256 + @as(usize, p2)])
+    ];
 }
 
 /// True when the pair selected for this id is the RFC dictionary/transform.
