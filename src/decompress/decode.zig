@@ -17,6 +17,7 @@ const huff = @import("../huffman/huffman.zig");
 const prefix = @import("prefix.zig");
 const ranges = @import("../common/prefix_ranges.zig");
 const shared_dict = @import("../common/shared_dictionary.zig");
+const dictionary_set = @import("../common/dictionary_set.zig");
 
 const BitReader = bit_reader.BitReader;
 const HuffmanCode = huff.HuffmanCode;
@@ -116,7 +117,7 @@ pub const ErrorCode = enum(i8) {
             .format_distance => error.InvalidDistance,
             .error_invalid_arguments => error.InvalidParameter,
             .alloc_context_modes, .alloc_tree_groups, .alloc_context_map, .alloc_ring_buffer_1, .alloc_ring_buffer_2, .alloc_block_type_trees => error.OutOfMemory,
-            .unreachable_state => error.CorruptedStream,
+            .unreachable_state => error.CorruptStream,
         };
     }
 };
@@ -223,6 +224,9 @@ const HUFFMAN_TABLE_MASK: u16 = (@as(u16, 1) << huff.HUFFMAN_TABLE_BITS) - 1;
 
 /// Decodes one symbol; requires >= 15 valid bits in the accumulator.
 inline fn decodeSymbol(bits: u64, table: []const HuffmanCode, br: *BitReader) u16 {
+    // An empty table means an invalid tree index reached the decoder; fail
+    // closed with the same sentinel used for other malformed tables.
+    if (table.len == 0) return 0xFFFF;
     const slot: usize = @intCast(bits & HUFFMAN_TABLE_MASK);
     var t = &table[slot];
     if (t.bits > huff.HUFFMAN_TABLE_BITS) {
@@ -260,6 +264,7 @@ inline fn readSymbolFast(table: []const HuffmanCode, br: *BitReader) ?u16 {
 /// Safe symbol decoding that works even with fewer than 15 bits available.
 /// Never consumes bits unless the whole symbol decodes.
 fn readSymbolSafe(table: []const HuffmanCode, br: *BitReader, result: *u64) bool {
+    if (table.len == 0) return false;
     if (br.ensureBits(huff.HUFFMAN_MAX_CODE_LENGTH)) {
         result.* = decodeSymbol(br.getBits(15), table, br);
         return true;
@@ -309,8 +314,8 @@ const MAX_STATIC_CONTEXTS = 13;
 
 /// A chunk of external (raw) dictionary attached before decompression starts.
 const CompoundDict = struct {
-    chunks: [16][]const u8 = undefined,
-    chunk_offsets: [17]u32 = undefined,
+    chunks: [shared_dict.MAX_COMPOUND_DICTS][]const u8 = undefined,
+    chunk_offsets: [shared_dict.MAX_COMPOUND_DICTS + 1]u32 = undefined,
     num_chunks: u8 = 0,
     total_size: u32 = 0,
     block_bits: u8 = 255, // 255 == uninitialized
@@ -389,7 +394,11 @@ pub const Decoder = struct {
     dist_htree_index: u8 = 0,
 
     metadata_cb: MetadataCallbacks = .{},
-    used_input: u64 = 0,
+
+    /// Custom word/transform configuration from a serialized shared
+    /// dictionary. Borrowed from the attached `SharedDictionary`, which must
+    /// outlive this decoder. Null means the RFC 7932 dictionary only.
+    dict_set: ?*const dictionary_set.Set = null,
 
     substate_metablock_header: MetablockHeaderState = .none,
     substate_uncompressed: UncompressedState = .none,
@@ -452,10 +461,10 @@ pub const Decoder = struct {
             d.metadata_cb = cb;
         }
         if (options.customDictionary) |dict| {
-            _ = d.attachDictionary(dict);
+            if (!d.attachDictionary(dict)) d.err = .error_compound_dictionary;
         }
         if (options.sharedDictionary) |s_dict| {
-            _ = d.attachSharedDictionary(s_dict);
+            if (!d.attachSharedDictionary(s_dict)) d.err = .error_compound_dictionary;
         }
         return d;
     }
@@ -477,27 +486,34 @@ pub const Decoder = struct {
         }
     }
 
-    /// Resets the decoder state for a new stream, retaining allocated ring buffer and tree arrays.
+    /// Resets the decoder state for a new stream, retaining allocated ring
+    /// buffer, tree arrays, and (when `options` is null) any attached
+    /// dictionary. Passing explicit options starts a fresh configuration and
+    /// replaces the dictionary with the one named there.
     pub fn reset(self: *Decoder, options: ?Options) void {
         self.cleanupAfterMetablock(true);
-        if (self.compound) |c| {
-            c.* = .{};
-            c.chunk_offsets[0] = 0;
-        }
+        // Dictionaries may only be attached while the decoder is uninited, so
+        // the stream state must be reset before the options are applied.
+        self.run_state = .uninited;
+        var dictionary_failed = false;
         if (options) |opts| {
+            if (self.compound) |c| {
+                c.* = .{};
+                c.chunk_offsets[0] = 0;
+            }
+            self.dict_set = null;
             self.options = opts;
             self.large_window = opts.largeWindow;
             if (opts.metadataCallbacks) |cb| {
                 self.metadata_cb = cb;
             }
             if (opts.customDictionary) |dict| {
-                _ = self.attachDictionary(dict);
+                if (!self.attachDictionary(dict)) dictionary_failed = true;
             }
             if (opts.sharedDictionary) |s_dict| {
-                _ = self.attachSharedDictionary(s_dict);
+                if (!self.attachSharedDictionary(s_dict)) dictionary_failed = true;
             }
         }
-        self.run_state = .uninited;
         self.loop_counter = 0;
         self.br = .{};
         self.buffer = @splat(0);
@@ -507,7 +523,13 @@ pub const Decoder = struct {
         self.max_distance = 0;
         self.dist_rb_idx = 0;
         self.dist_rb = .{ 16, 15, 11, 4 };
-        self.err = .success;
+        // A dictionary that could not be attached is a configuration error
+        // that persists across stream resets; every other error is cleared.
+        if (dictionary_failed) {
+            self.err = .error_compound_dictionary;
+        } else if (options != null or self.err != .error_compound_dictionary) {
+            self.err = .success;
+        }
         self.meta_block_remaining_len = 0;
         self.partial_pos_out = 0;
         self.rb_roundtrips = 0;
@@ -560,14 +582,21 @@ pub const Decoder = struct {
                     capacity = capacity *| 2;
                     if (self.options.maxOutputSize) |limit| {
                         if (capacity > limit) {
-                            if (total >= limit) return error.ResourceLimitExceeded;
+                            if (total >= limit) return error.OutputLimitExceeded;
                             capacity = limit;
                         }
                     }
                     out = try self.allocator.realloc(out, capacity);
                 },
                 .needs_more_input => return error.TruncatedInput,
-                .err => return self.err.toError(),
+                .err => {
+                    if (self.err == .resource_limit) {
+                        if (self.options.maxOutputSize) |limit| {
+                            if (total >= limit) return error.OutputLimitExceeded;
+                        }
+                    }
+                    return self.err.toError();
+                },
             }
         }
     }
@@ -615,7 +644,7 @@ pub const Decoder = struct {
     /// fed. Data is referenced (not copied) and must outlive the decoder.
     pub fn attachDictionary(self: *Decoder, data: []const u8) bool {
         if (data.len == 0) return true; // soft no-op
-        if (data.len > (1 << 24)) return false;
+        if (data.len > shared_dict.MAX_RAW_DICT_SIZE) return false;
         if (self.run_state != .uninited) return false;
         if (self.compound == null) {
             const c = self.allocator.create(CompoundDict) catch return false;
@@ -624,8 +653,8 @@ pub const Decoder = struct {
             self.compound = c;
         }
         const addon = self.compound.?;
-        if (addon.num_chunks == 16) return false;
-        if (data.len > (1 << 24) - addon.total_size) return false;
+        if (addon.num_chunks == shared_dict.MAX_COMPOUND_DICTS) return false;
+        if (data.len > shared_dict.MAX_RAW_DICT_SIZE - addon.total_size) return false;
         addon.chunks[addon.num_chunks] = data;
         addon.num_chunks += 1;
         addon.total_size += @intCast(data.len);
@@ -633,10 +662,29 @@ pub const Decoder = struct {
         return true;
     }
 
-    /// Attaches a shared dictionary containing one or more compound prefix chunks.
+    /// Attaches a shared dictionary containing one or more compound prefix
+    /// chunks. All-or-nothing: on failure the decoder keeps the chunks it had
+    /// before the call.
     pub fn attachSharedDictionary(self: *Decoder, dict: *const shared_dict.SharedDictionary) bool {
+        // Resolve the configuration conflict before mutating any state so a
+        // failed attach leaves the previous chunks and set untouched.
+        if (dict.set.initialized and self.dict_set != null and self.dict_set.? != &dict.set) {
+            return false;
+        }
+        const saved_chunks: u8 = if (self.compound) |c| c.num_chunks else 0;
+        const saved_total: u32 = if (self.compound) |c| c.total_size else 0;
         for (dict.prefixes[0..dict.prefix_count]) |chunk| {
-            if (!self.attachDictionary(chunk)) return false;
+            if (!self.attachDictionary(chunk)) {
+                if (self.compound) |c| {
+                    c.num_chunks = saved_chunks;
+                    c.total_size = saved_total;
+                    c.chunk_offsets[saved_chunks] = saved_total;
+                }
+                return false;
+            }
+        }
+        if (dict.set.initialized) {
+            self.dict_set = &dict.set;
         }
         return true;
     }
@@ -1001,9 +1049,12 @@ pub const Decoder = struct {
         var repeat_code_len = self.repeat_code_len;
 
         while (symbol < alphabet_size and space > 0) {
-            // Repeat codes consume up to 5 + 3 bits; a 16-bit fill window
-            // guarantees symbol + extras are always available.
-            if (!br.ensureBits(huff.HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH + 3)) {
+            // Top up as far as the input allows; a symbol may fit in fewer
+            // bits than the maximum, and the final code-length symbol of a
+            // valid stream can be that short.
+            _ = br.ensureBits(huff.HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH + 3);
+            const avail = br.availableBits();
+            if (avail == 0) {
                 self.h_symbol = symbol;
                 self.h_repeat = repeat;
                 self.h_space = space;
@@ -1011,8 +1062,30 @@ pub const Decoder = struct {
                 self.repeat_code_len = repeat_code_len;
                 return .needs_more_input;
             }
-            const p = &self.cl_table[@intCast(br.getBits(huff.HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH))];
+            const peeked = br.getBits(huff.HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH);
+            const p = &self.cl_table[@intCast(peeked)];
+            if (p.bits > avail) {
+                self.h_symbol = symbol;
+                self.h_repeat = repeat;
+                self.h_space = space;
+                self.prev_code_len = prev_code_len;
+                self.repeat_code_len = repeat_code_len;
+                return .needs_more_input;
+            }
             const code_len = p.value; // 0..17
+            const needed_extra: u32 = switch (code_len) {
+                constants.REPEAT_PREVIOUS_CODE_LENGTH => 2,
+                constants.REPEAT_ZERO_CODE_LENGTH => 3,
+                else => 0,
+            };
+            if (p.bits + needed_extra > avail) {
+                self.h_symbol = symbol;
+                self.h_repeat = repeat;
+                self.h_space = space;
+                self.prev_code_len = prev_code_len;
+                self.repeat_code_len = repeat_code_len;
+                return .needs_more_input;
+            }
             br.dropBits(p.bits); // 1..5 bits
             if (code_len < constants.REPEAT_PREVIOUS_CODE_LENGTH) {
                 processSingleCodeLength(code_len, &symbol, &repeat, &space, &prev_code_len, &self.chains, &self.chain_next, &self.code_length_histo);
@@ -1260,6 +1333,11 @@ pub const Decoder = struct {
                                 self.context_index = context_index;
                                 return .needs_more_input;
                             }
+                            // Codes are a zero, an RLE prefix, or an htree
+                            // index in 1..=256; anything wider is corruption.
+                            if (bits > max_run_length_prefix + 255) {
+                                return fail(.format_context_map_repeat);
+                            }
                             if (bits == 0) {
                                 context_map_arg.*[@intCast(context_index)] = 0;
                                 context_index += 1;
@@ -1300,6 +1378,12 @@ pub const Decoder = struct {
                     if (bits != 0) {
                         self.inverseMoveToFrontTransform(context_map_arg.*);
                     }
+                    // Every entry indexes a Huffman tree group. A malformed
+                    // map must not be able to steer symbol decoding outside
+                    // the group's trees.
+                    for (context_map_arg.*) |v| {
+                        if (v >= num_htrees.*) return fail(.format_huffman_space);
+                    }
                     self.substate_context_map = .none;
                     return .success;
                 },
@@ -1326,6 +1410,11 @@ pub const Decoder = struct {
         if (!readSymbolSafe(type_tree, br, &block_type)) {
             return .needs_more_input;
         }
+        // The type alphabet is num_block_types + 2; a wider value would
+        // index block-type state out of bounds.
+        if (block_type >= max_block_type + 2) {
+            return fail(.format_block_switch);
+        }
 
         // Read the block-count symbol from the separate length tree
         // (2..24 more bits), resumable as a unit via the saved state.
@@ -1334,6 +1423,9 @@ pub const Decoder = struct {
             if (!readSymbolSafe(len_tree, br, &index)) {
                 br.* = saved;
                 return .needs_more_input;
+            }
+            if (index >= constants.NUM_BLOCK_LEN_SYMBOLS) {
+                return fail(.format_block_length_1);
             }
             self.block_length_index = index;
         } else {
@@ -1384,6 +1476,106 @@ pub const Decoder = struct {
             return .{ .p1 = self.ringbuffer[0], .p2 = 0 };
         }
         return .{ .p1 = 0, .p2 = 0 };
+    }
+
+    /// Resolves and writes one static-dictionary reference (RFC dictionary or
+    /// a custom dictionary set) at `pos`. Returns the number of bytes written
+    /// in `out_len`.
+    fn copyFromStaticDictionary(
+        self: *Decoder,
+        pos: usize,
+        dist: i64,
+        copy_len: i64,
+        compound_size: i64,
+        out_len: *usize,
+    ) ErrorCode {
+        if (copy_len < dictionary_set.MIN_WORD_LENGTH or
+            copy_len > dictionary_set.MAX_WORD_LENGTH)
+        {
+            return fail(.format_dictionary);
+        }
+        const len: usize = @intCast(copy_len);
+
+        // A context-based shared dictionary selects the word/transform list
+        // from the two bytes preceding the reference.
+        const prev = self.prevBytes(pos);
+        const dict_id: usize = blk: {
+            const set = self.dict_set orelse break :blk 0;
+            if (!set.context_based) break :blk 0;
+            const ctx: usize = self.context_lookup[prev.p1] |
+                self.context_lookup[256 + @as(usize, prev.p2)];
+            break :blk set.context_map[ctx];
+        };
+
+        var words: *const dictionary_set.Dictionary = &dictionary_set.builtin_dictionary;
+        var tr: *const dictionary_set.Transform = &dictionary_set.builtin_transform;
+        if (self.dict_set) |set| {
+            words = set.wordFor(dict_id);
+            tr = set.transformFor(dict_id);
+        }
+
+        var shift: u32 = words.size_bits_by_length[len];
+        var address: i64 = dist - self.max_distance - 1 - compound_size;
+        var word_mask: i64 = (@as(i64, 1) << @intCast(shift)) - 1;
+        var word_idx: u64 = @intCast(address & word_mask);
+        var transform_idx: i64 = address >> @intCast(shift);
+
+        // Out-of-range addresses can belong to another dictionary in the set.
+        if ((transform_idx >= tr.num_transforms or words.size_bits_by_length[len] == 0)) {
+            if (self.dict_set) |set| {
+                if (set.num_dictionaries > 1) {
+                    var dist_remaining: i64 = address -
+                        @as(i64, (@as(u32, 1) << @intCast(shift)) & ~@as(u32, 1)) *
+                            @as(i64, tr.num_transforms);
+                    var d2: usize = 0;
+                    while (d2 < set.num_dictionaries) : (d2 += 1) {
+                        const words2 = set.wordFor(d2);
+                        if (d2 != dict_id and words2.size_bits_by_length[len] != 0) {
+                            const tr2 = set.transformFor(d2);
+                            const shift2: u32 = words2.size_bits_by_length[len];
+                            const num: i64 =
+                                @as(i64, (@as(u32, 1) << @intCast(shift2)) & ~@as(u32, 1)) *
+                                @as(i64, tr2.num_transforms);
+                            if (dist_remaining < num) {
+                                words = words2;
+                                tr = tr2;
+                                address = dist_remaining;
+                                shift = shift2;
+                                word_mask = (@as(i64, 1) << @intCast(shift)) - 1;
+                                word_idx = @intCast(address & word_mask);
+                                transform_idx = address >> @intCast(shift);
+                                break;
+                            }
+                            dist_remaining -= num;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compensate double distance-ring-buffer roll.
+        self.dist_rb_idx += self.distance_context;
+
+        if (words.size_bits_by_length[len] == 0) return fail(.format_dictionary);
+        if (transform_idx < 0 or transform_idx >= tr.num_transforms) {
+            return fail(.format_transform);
+        }
+
+        const offset: usize = @as(usize, words.offsets_by_length[len]) +
+            @as(usize, @intCast(word_idx)) * len;
+        if (offset + len > words.data.len) return fail(.format_dictionary);
+        const word = words.data[offset..][0..len];
+        const tidx: usize = @intCast(transform_idx);
+        if (tr.cut_off[0] >= 0 and transform_idx == tr.cut_off[0]) {
+            @memcpy(self.ringbuffer[pos..][0..len], word);
+            out_len.* = len;
+        } else {
+            out_len.* = tr.apply(self.ringbuffer[pos..], word, tidx);
+            if (out_len.* == 0 and self.distance_code <= 120) {
+                return fail(.format_transform);
+            }
+        }
+        return .success;
     }
 
     fn detectTrivialLiteralBlockTypes(self: *Decoder) void {
@@ -1524,12 +1716,12 @@ pub const Decoder = struct {
 
     /// Allocates or grows the ring buffer; keeps existing contents.
     fn ensureRingBuffer(self: *Decoder) bool {
+        const old = self.ringbuffer;
+        if (self.ringbuffer_size == self.new_ringbuffer_size) return true;
         if (self.options.ringBufferSizeLimit != 0 and self.new_ringbuffer_size > self.options.ringBufferSizeLimit) {
             self.err = .resource_limit;
             return false;
         }
-        const old = self.ringbuffer;
-        if (self.ringbuffer_size == self.new_ringbuffer_size) return true;
 
         const new_size: usize = @as(usize, self.new_ringbuffer_size) + RING_BUFFER_SLACK;
         const nb = self.allocator.alloc(u8, new_size) catch {
@@ -1762,7 +1954,7 @@ pub const Decoder = struct {
         // A table entry produced by a malformed stream can decode to a symbol
         // outside the command alphabet; reject it before indexing.
         if (cmd_code >= constants.NUM_COMMAND_SYMBOLS) {
-            _ = fail(.format_block_switch);
+            self.err = fail(.format_block_switch);
             return false;
         }
         self.last_cmd_sym = cmd_code;
@@ -2009,39 +2201,12 @@ pub const Decoder = struct {
                                 self.run_state = .command_post_write_1;
                                 break :dispatch;
                             }
-                        } else if (copy_len >= dictionary.min_word_length and
-                            copy_len <= dictionary.max_word_length)
-                        {
-                            const len: usize = @intCast(copy_len);
-                            const shift: u5 = @intCast(dictionary.size_bits_by_length[len]);
-                            const address: i64 = dist - self.max_distance - 1 - compound_size;
-                            const word_mask: i64 = (@as(i64, 1) << shift) - 1;
-                            const word_idx: usize = @intCast(address & word_mask);
-                            const transform_idx: usize = @intCast(address >> shift);
-                            // Compensate double distance-ring-buffer roll.
-                            self.dist_rb_idx += self.distance_context;
-                            var offset: usize = @as(usize, @intCast(dictionary.offsets_by_length[len])) +
-                                word_idx * len;
-                            _ = &offset;
-                            if (transform_idx >= transforms.num_transforms or
-                                dictionary.size_bits_by_length[len] == 0)
-                            {
-                                result = fail(.format_transform);
-                                break :dispatch;
-                            }
-                            const word = dictionary.data[offset..][0..len];
+                        } else {
                             var out_len: usize = 0;
-                            if (transform_idx ==
-                                @as(usize, @intCast(transforms.cut_off_transforms[0])))
-                            {
-                                @memcpy(self.ringbuffer[pos..][0..len], word);
-                                out_len = len;
-                            } else {
-                                out_len = transforms.transformDictionaryWord(self.ringbuffer[pos..], word, transform_idx);
-                                if (out_len == 0 and self.distance_code <= 120) {
-                                    result = fail(.format_transform);
-                                    break :dispatch;
-                                }
+                            const r = self.copyFromStaticDictionary(pos, dist, copy_len, compound_size, &out_len);
+                            if (r != .success) {
+                                result = r;
+                                break :dispatch;
                             }
                             pos += out_len;
                             self.meta_block_remaining_len -= @intCast(out_len);
@@ -2049,9 +2214,6 @@ pub const Decoder = struct {
                                 self.run_state = .command_post_write_1;
                                 break :dispatch;
                             }
-                        } else {
-                            result = fail(.format_dictionary);
-                            break :dispatch;
                         }
                     } else {
                         // LZ77 backward reference.
@@ -2196,7 +2358,17 @@ pub const Decoder = struct {
                             // `pos` is preserved: the buffer prefix is
                             // unchanged, only the window is extended.
                             result = .success;
-                            std.debug.assert(self.buffer_length < 8);
+                            if (self.buffer_length == self.buffer.len) {
+                                // The staging window is full: drop the bytes
+                                // already consumed from its front before
+                                // extending it.
+                                self.compactBuffer();
+                                self.br.input = self.buffer[0..self.buffer_length];
+                                self.br.pos = 0;
+                                if (self.buffer_length == self.buffer.len) {
+                                    break :state_loop;
+                                }
+                            }
                             self.buffer[self.buffer_length] = input[0];
                             self.buffer_length += 1;
                             self.br.input = self.buffer[0..self.buffer_length];
@@ -2381,6 +2553,10 @@ pub const Decoder = struct {
                     if (self.substate_read_block_length == .none) {
                         if (!readSymbolSafe(len_tree, &self.br, &index)) {
                             result = .needs_more_input;
+                            continue :state_loop;
+                        }
+                        if (index >= constants.NUM_BLOCK_LEN_SYMBOLS) {
+                            result = fail(.format_block_length_1);
                             continue :state_loop;
                         }
                         self.block_length_index = index;
@@ -2606,29 +2782,43 @@ pub fn decompressWithOptions(
     input: []const u8,
     options: Options,
 ) ![]u8 {
+    var dec = Decoder.init(allocator, options);
+    defer dec.deinit();
+
     var capacity: usize = @max(@as(usize, 4096), input.len *| 4);
+    if (options.maxOutputSize) |limit| capacity = @min(capacity, @max(limit, 1));
+    var out = try allocator.alloc(u8, capacity);
+    errdefer allocator.free(out);
+
+    var in: []const u8 = input;
+    var total: u64 = 0;
     while (true) {
-        var dec = Decoder.init(allocator, options);
-        defer dec.deinit();
-
-        var in: []const u8 = input;
-        var out = try allocator.alloc(u8, capacity);
-        defer allocator.free(out);
-
-        var avail: []u8 = out;
-        var total: u64 = 0;
+        var avail: []u8 = out[@intCast(total)..];
         switch (dec.decompressStream(&in, &avail, &total)) {
             .success => {
-                const result = try allocator.alloc(u8, @intCast(total));
-                @memcpy(result, out[0..@intCast(total)]);
-                return result;
+                const final_len: usize = @intCast(total);
+                if (out.len == final_len) return out;
+                return try allocator.realloc(out, final_len);
             },
             .needs_more_output => {
-                capacity = capacity *| 2;
-                continue;
+                const used: usize = @intCast(total);
+                if (options.maxOutputSize) |limit| {
+                    if (used >= limit) return error.OutputLimitExceeded;
+                    capacity = @min(limit, @max(capacity *| 2, used + (used >> 1) + 4096));
+                } else {
+                    capacity = @max(capacity *| 2, used + (used >> 1) + 4096);
+                }
+                out = try allocator.realloc(out, capacity);
             },
             .needs_more_input => return error.TruncatedInput,
-            .err => return dec.errorCode().toError(),
+            .err => {
+                if (dec.errorCode() == .resource_limit) {
+                    if (options.maxOutputSize) |limit| {
+                        if (total >= limit) return error.OutputLimitExceeded;
+                    }
+                }
+                return dec.errorCode().toError();
+            },
         }
     }
 }
@@ -3071,4 +3261,40 @@ test "regression: reset decoder exposes no stale context bytes at stream start" 
     const got2 = try dec.decompress(comp2);
     defer allocator.free(got2);
     try testing.expectEqualSlices(u8, src2, got2);
+}
+
+fn testCustomStaticSet(allocator: Allocator) !dictionary_set.Set {
+    const word_list = try allocator.alloc(dictionary_set.Dictionary, 1);
+    word_list[0] = dictionary_set.Dictionary.init(@splat(0), &.{});
+    return .{
+        .allocator = allocator,
+        .initialized = true,
+        .num_dictionaries = 1,
+        .words = word_list,
+    };
+}
+
+test "decoder shared dictionary attach is all-or-nothing on conflict" {
+    const allocator = testing.allocator;
+    var first = SharedDictionary.init(allocator);
+    defer first.deinit();
+    first.set = try testCustomStaticSet(allocator);
+    try testing.expect(first.attach(.raw, "alpha-prefix"));
+
+    var second = SharedDictionary.init(allocator);
+    defer second.deinit();
+    second.set = try testCustomStaticSet(allocator);
+    try testing.expect(second.attach(.raw, "bravo-prefix"));
+
+    var dec = Decoder.init(allocator, .{});
+    defer dec.deinit();
+    try testing.expect(dec.attachSharedDictionary(&first));
+    const chunks = dec.compound.?.num_chunks;
+    const total = dec.compound.?.total_size;
+
+    // The conflicting set must be rejected before its prefix is attached.
+    try testing.expect(!dec.attachSharedDictionary(&second));
+    try testing.expectEqual(chunks, dec.compound.?.num_chunks);
+    try testing.expectEqual(total, dec.compound.?.total_size);
+    try testing.expect(dec.dict_set == &first.set);
 }

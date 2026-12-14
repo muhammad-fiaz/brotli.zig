@@ -1,25 +1,22 @@
 //! Bit-level view of Brotli streams: LSB-first bit packing, the unit
-//! every header field and Huffman code is built from.
+//! every header field and Huffman code is built from. Uses the library's own
+//! `bit_writer` and `BitReader` primitives.
 
 const std = @import("std");
-
-/// Appends `count` low bits of `value` to an LSB-first accumulator.
-fn appendBits(acc: *u64, n_bits: *u6, value: u64, count: u6) void {
-    acc.* |= (value & ((@as(u64, 1) << count) - 1)) << n_bits.*;
-    n_bits.* += count;
-}
+const brotli = @import("brotli");
 
 pub fn main() void {
     // Pack 3-bit field 0b101, then 5-bit field 0b11011 -> 0b11011_101 LSB-first.
-    var acc: u64 = 0;
-    var n: u6 = 0;
-    appendBits(&acc, &n, 0b101, 3);
-    appendBits(&acc, &n, 0b11011, 5);
-    std.debug.print("packed {d} bits -> 0x{X:0>2}\n", .{ n, acc });
+    var storage: [8]u8 = @splat(0);
+    var pos: usize = 0;
+    brotli.bit_writer.writeBits(3, 0b101, &pos, &storage);
+    brotli.bit_writer.writeBits(5, 0b11011, &pos, &storage);
+    std.debug.print("packed {d} bits -> 0x{X:0>2}\n", .{ pos, storage[0] });
 
     // Read them back in the same order a decoder would.
-    const f1: u64 = acc & 7;
-    const f2: u64 = (acc >> 3) & 31;
+    var br = brotli.BitReader.init(&storage);
+    const f1 = br.readBits24(3).?;
+    const f2 = br.readBits24(5).?;
     std.debug.print("field1=0b{b:0>3} field2=0b{b:0>5}\n", .{ f1, f2 });
 
     // Huffman codes are stored most-significant-bit first within each

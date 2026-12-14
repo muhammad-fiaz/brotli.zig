@@ -17,7 +17,6 @@ zig-pkg/
 *.exe
 
 # Editors / IDEs
-.vscode/
 .idea/
 *.swp
 .swo
@@ -37,3 +36,5 @@ Thumbs.db
 # Temporary diagnostic logs (Phase A-E workflow, never committed)
 /tmp/
 
+config.bat
+node_modules

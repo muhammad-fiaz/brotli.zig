@@ -80,3 +80,35 @@ test "fuzz: random truncated real stream" {
         @memcpy(buf[0..512], compressed[0..512]);
     }
 }
+
+test "fuzz: chunked streaming decode does not crash" {
+    // Arbitrary chunk boundaries, tiny output windows and end-of-input
+    // signalling must never panic: only graceful errors or completion.
+    const compressed = @embedFile("dictionary_sample.br");
+    var prng = std.Random.DefaultPrng.init(0xC0DE);
+    const rand = prng.random();
+
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        var sd = brotli.StreamingDecompressor.init(std.heap.page_allocator, .{});
+        defer sd.deinit();
+
+        const cut = rand.uintLessThan(usize, compressed.len);
+        const data = compressed[0..cut];
+        var off: usize = 0;
+        var out_buf: [257]u8 = undefined;
+        var guard: usize = 0;
+        while (off < data.len and guard < 100_000) : (guard += 1) {
+            const take = @min(data.len - off, rand.intRangeAtMost(usize, 1, 7));
+            sd.feed(data[off..][0..take]) catch break;
+            off += take;
+            const cap = rand.intRangeAtMost(usize, 1, out_buf.len);
+            _ = sd.take(out_buf[0..cap]) catch break;
+        }
+        sd.endInput();
+        while (guard < 200_000) : (guard += 1) {
+            const n = sd.take(&out_buf) catch break;
+            if (n == 0) break;
+        }
+    }
+}

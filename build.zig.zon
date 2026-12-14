@@ -1,8 +1,8 @@
 .{
     .name = .brotli,
     .fingerprint = 0xba7766d3c800d0ba,
-    .version = "0.0.7",
-    .minimum_zig_version = "0.17.0",
+    .version = "0.0.8",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "build.zig",

@@ -6,6 +6,8 @@
 
 const std = @import("std");
 const static_dict = @import("static_dict.zig");
+const custom_dictionary = @import("custom_dictionary.zig");
+const dictionary_mod = @import("../dictionary/dictionary.zig");
 
 pub const MIN_MATCH = 4;
 /// Longest copy length the format's copy-length codes express (code 23 with
@@ -33,14 +35,16 @@ fn matchScoreLast(len: usize) i64 {
     return SCORE_BASE + 135 * @as(i64, @intCast(len)) + SCORE_LAST_BONUS;
 }
 
-/// A resolved built-in dictionary reference attached to a command.
+/// A resolved static-dictionary reference attached to a command.
 pub const DictRef = struct {
     /// Base word length carried in the stream copy-length field.
     len_code: u32,
     /// Word index within its length class.
     word_idx: u16,
-    /// RFC transform index into the shared transform table.
+    /// Transform index into the selected transform list.
     transform_idx: u16,
+    /// Dictionary id selected by the literal context at the copy start.
+    dict_id: u8 = 0,
 };
 
 pub const Command = struct {
@@ -138,6 +142,13 @@ fn hash4(buf: []const u8, pos: usize) u32 {
 /// which accepts unaligned slices. The first differing byte is recovered from
 /// the XOR with a trailing-zero count, so the result is exactly the byte-wise
 /// answer.
+/// Match length capped so a copy sourced inside the attached dictionary
+/// never runs past its end (the decoder copies compound bytes verbatim).
+inline fn matchLenCapped(buf: []const u8, from: usize, pos: usize, cap: usize, dict_end: usize) usize {
+    const dict_cap = if (from < dict_end) dict_end - from else cap;
+    return matchLenAt(buf, from, pos, @min(cap, dict_cap));
+}
+
 pub fn matchLenAt(buf: []const u8, a: usize, b: usize, max: usize) usize {
     const n = @min(max, buf.len - @max(a, b));
     var i: usize = 0;
@@ -178,13 +189,16 @@ pub const Matcher = struct {
     head: []i64,
     prev: []i64,
     params: Params,
+    /// One past the last attached-dictionary byte in `buf`; matches sourced
+    /// inside it may not extend past its end.
+    dict_end: usize,
 
-    pub fn init(allocator: std.mem.Allocator, buf: []const u8, params: Params) !Matcher {
+    pub fn init(allocator: std.mem.Allocator, buf: []const u8, params: Params, dict_end: usize) !Matcher {
         const head = try allocator.alloc(i64, HASH_SIZE);
         @memset(head, -1);
         const prev = try allocator.alloc(i64, buf.len);
         @memset(prev, -1);
-        return .{ .allocator = allocator, .buf = buf, .head = head, .prev = prev, .params = params };
+        return .{ .allocator = allocator, .buf = buf, .head = head, .prev = prev, .params = params, .dict_end = dict_end };
     }
 
     pub fn deinit(self: *Matcher) void {
@@ -209,7 +223,7 @@ pub const Matcher = struct {
 
     pub fn findAt(self: *const Matcher, pos: usize, end: usize, max_dist: usize, best_floor: usize) ?MatchResult {
         const empty = DistRb{};
-        return findMatch(self.buf, pos, end, max_dist, self.head, self.prev, self.params, best_floor, &empty, 0);
+        return findMatch(self.buf, pos, end, max_dist, self.head, self.prev, self.params, best_floor, &empty, 0, self.dict_end);
     }
 
     /// Collects several distinct matches at `pos`, not just the longest.
@@ -255,7 +269,7 @@ pub const Matcher = struct {
             const dist = pos - c;
             if (dist > limit) break;
 
-            const l = matchLenAt(buf, c, pos, cap);
+            const l = matchLenCapped(buf, c, pos, cap, self.dict_end);
 
             if (l >= self.params.min_match) {
                 var slot: ?usize = null;
@@ -349,6 +363,7 @@ fn findMatch(
     best_floor: usize,
     cache: *const DistRb,
     num_cache_check: u32,
+    dict_end: usize,
 ) ?MatchResult {
     if (pos + params.min_match > end) return null;
     const cap_total = @min(end - pos, MAX_MATCH);
@@ -370,7 +385,7 @@ fn findMatch(
         {
             continue;
         }
-        const l = matchLenAt(buf, from, pos, cap_total);
+        const l = matchLenCapped(buf, from, pos, cap_total, dict_end);
         if (l >= params.min_match and l > best_len) {
             const score = SCORE_BASE + 135 * @as(i64, @intCast(l)) + (if (ci == 0) SCORE_LAST_BONUS else SCORE_LAST_BONUS - cachePenalty(ci));
             if (score > best_score) {
@@ -402,7 +417,7 @@ fn findMatch(
             cand = prev[c];
             continue;
         }
-        const l = matchLenAt(buf, c, pos, cap_total);
+        const l = matchLenCapped(buf, c, pos, cap_total, dict_end);
         if (l > best_len) {
             const score = matchScore(l, @intCast(dist));
             if (score > best_score) {
@@ -443,6 +458,8 @@ pub fn compress(
     params: Params,
     out: *std.ArrayList(Command),
     lut: ?*const static_dict.Lut,
+    dict_end: usize,
+    dictionary: ?*const custom_dictionary.DictionaryCtx,
 ) !void {
     const head = try allocator.alloc(i64, HASH_SIZE);
     @memset(head, -1);
@@ -470,32 +487,62 @@ pub fn compress(
     while (pos < end) {
         if (pos + params.min_match > end) break;
 
-        var m = findMatch(buf, pos, end, max_dist, head, prev, params, params.min_match - 1, &drb, params.num_cache_check);
+        var m = findMatch(buf, pos, end, max_dist, head, prev, params, params.min_match - 1, &drb, params.num_cache_check, dict_end);
 
-        // Built-in dictionary fallback when the window found no match.
+        // Dictionary fallback when the window found no match.
         if (m == null) {
-            if (lut) |l| {
+            var dict_hit: ?custom_dictionary.Index.Found = null;
+            if (dictionary) |dc| {
+                const stream_pos = pos -| dc.prefix;
+                const p1: u8 = if (stream_pos >= 1) buf[pos - 1] else 0;
+                const p2: u8 = if (stream_pos >= 2) buf[pos - 2] else 0;
+                dict_hit = dc.find(
+                    buf[pos..],
+                    pos -| dc.prefix,
+                    p1,
+                    p2,
+                    params.min_match,
+                    @min(end - pos, MAX_MATCH),
+                    max_dist,
+                );
+            } else if (lut) |l| {
                 if (static_dict.findBest(l, buf[pos..], params.min_match, @min(end - pos, MAX_MATCH))) |cand| {
-                    if (cand.len >= 5) {
-                        const stop = pos + cand.len;
-                        var ip = pos;
-                        while (ip < stop) : (ip += 1) {
-                            if (ip + params.min_match <= end) insertHash(head, prev, buf, ip);
-                        }
-                        try out.append(allocator, .{
-                            .insert_len = @intCast(pos - lit_start),
-                            .copy_len = @intCast(cand.len),
-                            .dist = 0,
-                            .dict = .{
-                                .len_code = @intCast(cand.len_code),
-                                .word_idx = cand.word_idx,
-                                .transform_idx = cand.transform_idx,
-                            },
-                        });
-                        pos = stop;
-                        lit_start = stop;
-                        continue;
+                    const shift = dictionary_mod.size_bits_by_length[cand.len_code];
+                    const address = (@as(usize, cand.transform_idx) << @intCast(shift)) | cand.word_idx;
+                    dict_hit = .{
+                        .candidate = .{
+                            .len = cand.len,
+                            .len_code = cand.len_code,
+                            .word_idx = cand.word_idx,
+                            .transform_idx = @intCast(cand.transform_idx),
+                            .dict_id = 0,
+                        },
+                        .match_len = cand.len,
+                        .distance = @min(pos, max_dist) + 1 + address,
+                    };
+                }
+            }
+            if (dict_hit) |found| {
+                if (found.match_len >= 5) {
+                    const stop = pos + found.match_len;
+                    var ip = pos;
+                    while (ip < stop) : (ip += 1) {
+                        if (ip + params.min_match <= end) insertHash(head, prev, buf, ip);
                     }
+                    try out.append(allocator, .{
+                        .insert_len = @intCast(pos - lit_start),
+                        .copy_len = @intCast(found.match_len),
+                        .dist = 0,
+                        .dict = .{
+                            .len_code = @intCast(found.candidate.len_code),
+                            .word_idx = found.candidate.word_idx,
+                            .transform_idx = found.candidate.transform_idx,
+                            .dict_id = found.candidate.dict_id,
+                        },
+                    });
+                    pos = stop;
+                    lit_start = stop;
+                    continue;
                 }
             }
         }
@@ -509,7 +556,7 @@ pub fn compress(
             var cur_score = cur_m.score;
             var delays: u32 = 0;
             while (delays < 4 and pos + 1 + params.min_match <= end) {
-                const m2 = findMatch(buf, pos + 1, end, max_dist, head, prev, params, params.min_match - 1, &drb, params.num_cache_check) orelse break;
+                const m2 = findMatch(buf, pos + 1, end, max_dist, head, prev, params, params.min_match - 1, &drb, params.num_cache_check, dict_end) orelse break;
                 if (m2.score < cur_score + SCORE_LAZY_DIFF) break;
                 pos += 1;
                 insertHash(head, prev, buf, pos);
@@ -519,7 +566,9 @@ pub fn compress(
                 delays += 1;
                 if (pos + 1 + params.min_match > end) break;
             }
-            if (delays > 0) continue;
+            // The delayed match is already the best one found at the final
+            // position; re-searching here would only see the self reference
+            // we just inserted and lose it.
         }
 
         if (m == null) {

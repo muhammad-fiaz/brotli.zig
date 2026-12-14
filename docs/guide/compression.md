@@ -48,10 +48,16 @@ For parameter IDs and progress callbacks see [Encoder](../api/compressor).
 
 ## Preallocated Output
 
+`decompressInto` writes into a caller-owned buffer and returns the byte count:
+
 ```zig
-var dst = try allocator.alloc(u8, brotli.maxCompressedSize(data.len));
+const compressed = try brotli.compress(allocator, data);
+defer allocator.free(compressed);
+
+const dst = try allocator.alloc(u8, data.len);
 defer allocator.free(dst);
-_ = try brotli.decompressInto(allocator, try brotli.compress(allocator, data), dst);
+const n = try brotli.decompressInto(allocator, compressed, dst);
+// dst[0..n] holds the original data
 ```
 
 ## Quality Guide
@@ -79,4 +85,7 @@ const compressed = try brotli.compressWithOptions(allocator, data, .{
 });
 ```
 
-Requires `.largeWindow = true` on the decoder side. Not RFC-compatible.
+Requires `.largeWindow = true` on the decoder side. This is the Large Window
+Brotli extension beyond RFC 7932. Qualities `0..2` ignore `largeWindow` (the
+fast static-entropy paths cannot describe such streams) and emit a standard
+window instead.

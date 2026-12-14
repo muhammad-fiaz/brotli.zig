@@ -63,17 +63,18 @@ pub const StreamingDecompressor = struct {
         return self.inner.attachSharedDictionary(dict);
     }
 
-    /// Feeds input bytes into the internal accumulation buffer.
+    /// Feeds input bytes into the internal accumulation buffer. Rejected once
+    /// `endInput` has been called or the stream has completed.
     pub fn feed(self: *StreamingDecompressor, chunk: []const u8) !void {
+        if (self.input_ended or self.finished_) return error.InvalidStreamingState;
         try self.inbuf.appendSlice(self.allocator, chunk);
     }
 
-    /// Signals no more input will arrive; flushes any remaining partial data.
+    /// Signals no more input will arrive. Subsequent `take` calls drain the
+    /// decoder and report `error.TruncatedInput` if the stream is incomplete.
     pub fn endInput(self: *StreamingDecompressor) void {
+        if (self.input_ended) return;
         self.input_ended = true;
-        var empty: []const u8 = &.{};
-        var avail: []u8 = &.{};
-        _ = self.inner.decompressStream(&empty, &avail, null);
     }
 
     /// Decodes into `out`; returns bytes written during this call.
@@ -82,6 +83,7 @@ pub const StreamingDecompressor = struct {
     /// needs input is truncated and `take` reports `error.TruncatedInput`
     /// instead of stalling with zero bytes forever.
     pub fn take(self: *StreamingDecompressor, out: []u8) !usize {
+        if (out.len == 0) return 0;
         var avail: []u8 = out;
         const total_before = self.inner.partial_pos_out;
         var needs_input = false;
@@ -95,7 +97,7 @@ pub const StreamingDecompressor = struct {
                 .success => self.finished_ = true,
                 .needs_more_input => needs_input = true,
                 .needs_more_output => {},
-                .err => return error.BrotliStreamError,
+                .err => return self.inner.errorCode().toError(),
             }
             if (self.fed_pos > 0) {
                 const rem = self.inbuf.items.len - self.fed_pos;
@@ -113,7 +115,7 @@ pub const StreamingDecompressor = struct {
                 .success => self.finished_ = true,
                 .needs_more_input => needs_input = true,
                 .needs_more_output => {},
-                .err => return error.BrotliStreamError,
+                .err => return self.inner.errorCode().toError(),
             }
         }
 
@@ -132,7 +134,7 @@ pub const StreamingDecompressor = struct {
         var in_chunk: [16384]u8 = undefined;
         var out_chunk: [16384]u8 = undefined;
 
-        while (!self.isFinished()) {
+        while (true) {
             const n_in = reader.readSliceShort(&in_chunk) catch |err| return err;
             if (n_in > 0) {
                 try self.feed(in_chunk[0..n_in]);
@@ -142,15 +144,16 @@ pub const StreamingDecompressor = struct {
 
             while (true) {
                 const n_out = try self.take(&out_chunk);
-                if (n_out > 0) {
-                    try writer.writeAll(out_chunk[0..n_out]);
-                }
                 if (n_out == 0) break;
+                try writer.writeAll(out_chunk[0..n_out]);
             }
 
-            if (n_in == 0 and !self.isFinished()) {
+            if (self.isFinished()) return;
+            if (n_in == 0) {
+                // Input ended and take has drained everything it could: the
+                // stream is either corrupt or truncated, never silently OK.
                 if (self.hasError()) return self.errorCode().toError();
-                break;
+                return error.TruncatedInput;
             }
         }
     }
@@ -323,4 +326,21 @@ test "StreamingDecompressor reports truncation instead of stalling" {
     }
     // A halved stream must never decode to completion.
     return error.TruncatedStreamAccepted;
+}
+
+test "StreamingDecompressor rejects input after endInput" {
+    var sd = StreamingDecompressor.init(testing.allocator, .{});
+    defer sd.deinit();
+    sd.endInput();
+    try testing.expectError(error.InvalidStreamingState, sd.feed("late"));
+}
+
+test "StreamingDecompressor read reports truncated input" {
+    const stream = "\x0b\x02\x80\x58\x79\x7a\x7a\x79\x03"; // "Xyzzy"
+    var sd = StreamingDecompressor.init(testing.allocator, .{});
+    defer sd.deinit();
+    var reader = std.Io.Reader.fixed(stream[0 .. stream.len / 2]);
+    var out_buf: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&out_buf);
+    try testing.expectError(error.TruncatedInput, sd.read(&reader, &writer));
 }

@@ -4,6 +4,7 @@
 
 | Version | Supported          |
 |---------|--------------------|
+| 0.0.8   | :white_check_mark: |
 | 0.0.7   | :white_check_mark: |
 | 0.0.6   | :white_check_mark: |
 | 0.0.5   | :x:                |
@@ -11,6 +12,23 @@
 | < 0.0.4 | :x:                |
 
 ## Known issues in earlier releases
+
+Releases before `0.0.8` could compute wrong matches (or trap with an integer
+overflow in safety-checked builds) when compressing inputs larger than the
+encoder's history window mask: the sliding buffer was rebased without
+invalidating the persistent match-finder tables. `0.0.8` enforces a bounded
+position space, re-indexes the hashers after every rebase, and adds a
+multi-megabyte regression test. `0.0.8` also caps dictionary-sourced matches at
+the dictionary end, so an encoder can no longer emit a compound reference that
+a conforming decoder rejects, and tightens streaming-state handling
+(feed-after-endInput, post-finish operations, writer error latching).
+
+`0.0.8` additionally hardens dictionary and decoder handling: serialized shared
+dictionaries are parsed with full bounds validation, context-map entries and
+block-type/length symbols are validated before indexing, transform output is
+clamped to its destination, and the raw dictionary limit now follows the
+reference compound address space (`INT32_MAX`, 2 GiB - 1 byte, on every host)
+instead of an artificial 16 MiB cap.
 
 Releases before `0.0.6` did not build on 32-bit targets (`x86`, `armv7`, `thumb`,
 `riscv32`). The quality 0 and quality 1 fast paths derived entropy-code symbol
@@ -46,7 +64,7 @@ match can span the boundary, for example a payload of the form
 `"ABCD" * n` with `n` large enough to exceed the block size.
 
 Applications that accept untrusted compressed data, or compress untrusted or
-generated input, should upgrade to `0.0.7` or later.
+generated input, should upgrade to `0.0.8` or later.
 
 ## Reporting a Vulnerability
 

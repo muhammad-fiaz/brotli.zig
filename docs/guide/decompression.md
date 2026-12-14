@@ -28,12 +28,19 @@ defer sd.deinit();
 
 var out_buf: [4096]u8 = undefined;
 for (chunks) |chunk| {
-    sd.feed(chunk);
-    const n = try sd.take(&out_buf);
-    // consume out_buf[0..n]
+    try sd.feed(chunk);
+    while (true) {
+        const n = try sd.take(&out_buf);
+        if (n == 0) break;
+        // consume out_buf[0..n]
+    }
 }
-sd.feed(&.{});
-while (!sd.isFinished()) _ = try sd.take(&out_buf);
+sd.endInput();
+while (true) {
+    const n = try sd.take(&out_buf);
+    if (n == 0) break;
+    // consume final out_buf[0..n]
+}
 ```
 
 ## Raw Decoder
@@ -43,5 +50,9 @@ directly - see [Decoder](../api/decompressor).
 
 ## Errors
 
-Corrupt or truncated streams return `error.BrotliDecompressionError`; the
-underlying decoder exposes precise `ErrorCode` values via `errorCode()`.
+Malformed streams return specific errors such as `error.InvalidHeader`,
+`error.InvalidMetaBlock`, `error.InvalidHuffmanTree`, `error.InvalidDistance`,
+`error.InvalidDictionaryReference` or `error.CorruptStream`; truncated input
+returns `error.TruncatedInput`, and configured limits return
+`error.ResourceLimitExceeded` / `error.OutputLimitExceeded`. The underlying
+decoder exposes precise `ErrorCode` values via `errorCode()`.

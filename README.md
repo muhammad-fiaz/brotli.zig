@@ -3,7 +3,7 @@
 # brotli.zig
 
 <a href="https://muhammad-fiaz.github.io/brotli.zig/"><img src="https://img.shields.io/badge/docs-muhammad--fiaz.github.io-blue" alt="Documentation"></a>
-<a href="https://ziglang.org/"><img src="https://img.shields.io/badge/Zig-0.17.0-orange.svg?logo=zig" alt="Zig Version"></a>
+<a href="https://ziglang.org/"><img src="https://img.shields.io/badge/Zig-0.17.1-orange.svg?logo=zig" alt="Zig Version"></a>
 <a href="https://github.com/muhammad-fiaz/brotli.zig"><img src="https://img.shields.io/github/stars/muhammad-fiaz/brotli.zig" alt="GitHub stars"></a>
 <a href="https://github.com/muhammad-fiaz/brotli.zig/issues"><img src="https://img.shields.io/github/issues/muhammad-fiaz/brotli.zig" alt="GitHub issues"></a>
 <a href="https://github.com/muhammad-fiaz/brotli.zig/pulls"><img src="https://img.shields.io/github/issues-pr/muhammad-fiaz/brotli.zig" alt="GitHub pull requests"></a>
@@ -24,20 +24,20 @@
 
 </div>
 
-`brotli.zig` is a complete, native Zig implementation of the [Brotli](https://www.brotli.org/) compressed-data format (RFC 7932, including Large Window Brotli) targeting **Zig 0.17.0**, built entirely from scratch in pure Zig. No C bindings, no libc, and no external dependencies.
+`brotli.zig` is a complete, native Zig implementation of the [Brotli](https://www.brotli.org/) compressed-data format (RFC 7932, including Large Window Brotli) targeting **Zig 0.17.1**, built entirely from scratch in pure Zig. No C bindings, no libc, and no external dependencies.
 
 > [!TIP]
 > If you build with brotli.zig, make sure to give it a star!
 
 > [!NOTE]
-> `brotli.zig` implements the RFC 7932 format specification and Large Window extension. The upstream [Brotli project](https://github.com/google/brotli) is used as a reference for format behavior, compatibility requirements, and interoperability testing.
+> `brotli.zig` implements the RFC 7932 format specification and Large Window extension, following the format behavior of upstream Brotli 1.2.1 (reported as `brotli.specVersion`). The upstream [Brotli project](https://github.com/google/brotli) is used as a reference for format behavior, compatibility requirements, and interoperability testing.
 >
 > - **Streaming decoder state machine** - window bits (incl. large window up to 30), metablock headers, metadata blocks, uncompressed metablocks, partial input/output resumption across arbitrary byte splits.
 > - **Huffman decoding & encoding** - canonical codes, code-length tables, two-level explicit tables, simple/complex tree construction.
 > - **Context modeling** - 2nd-order literal context models, context maps with inverse move-to-front and RLE decoding.
 > - **LZ77 back-references** with ring-buffer history and distance caches.
 > - **Static dictionary** - complete 122,784-byte RFC 7932 static dictionary with 121 transforms.
-> - **Custom dictionaries** - attach shared raw dictionaries to encoder and decoder.
+> - **Custom dictionaries** - attach shared raw or serialized dictionaries to encoder and decoder, including custom word lists, transforms and context-based selection.
 > - **Native encoder** - hash-chain match finder, Huffman coding, block splitting, quality levels 0-11, literal block switching, NPOSTFIX/NDIRECT distance coding, metadata metablocks.
 > - **Progress callbacks** - monitor streaming compression progress for large inputs.
 > - **Reusable contexts** - initialize once, compress/decompress multiple streams via `reset()`, eliminating allocation churn.
@@ -58,14 +58,14 @@
 | **Streaming Compressor** | `StreamingCompressor` with `write(chunk, writer)` and `finish(writer)` |
 | **Streaming Decompressor** | `StreamingDecompressor` with `read(reader, writer)` and `feed(chunk)` / `take(out)` |
 | **Dictionary Compression** | `attachDictionary()` on both compressor and decompressor |
-| **Shared / Compound Dictionaries** | `brotli.SharedDictionary` supporting up to 15 compound chunks |
+| **Shared / Compound Dictionaries** | `brotli.SharedDictionary` supporting up to 15 compound chunks, raw and serialized payloads, custom word/transform lists and context-based selection |
 | **UTF-8 Heuristic Modeling** | Automatic UTF-8 detection and context modeling optimization |
 | **Built-in Static Dictionary** | Complete RFC 7932 word list + 121 transforms |
 | **Window Sizes** | LGWIN 10-24 standard; large-window up to 30 |
 | **Modes** | Generic (`.generic`), text (`.text`), and font (`.font`) |
 | **Resource Limits** | `maxOutputSize` and `ringBufferSizeLimit` on `DecompressionOptions` |
 | **Canonical Error Set** | Coherent `brotli.Error` error set mapped from internal codes |
-| **Zero Dependencies** | Pure Zig implementation targeting Zig 0.17.0 |
+| **Zero Dependencies** | Pure Zig implementation targeting Zig 0.17.1 |
 
 </details>
 
@@ -80,7 +80,7 @@
 
 | Requirement | Version | Notes |
 |---|---|---|
-| **Zig** | **0.17.0** (required) | Download from [ziglang.org](https://ziglang.org/download/) |
+| **Zig** | **0.17.1** (required) | Download from [ziglang.org](https://ziglang.org/download/) |
 | **Operating System** | Windows 10+, Linux, macOS | Cross-platform support |
 
 ---
@@ -146,7 +146,7 @@ zig build test -Dtarget=x86-windows -Doptimize=ReleaseSafe
 ### Method 1: Zig Fetch (Recommended) - Latest Release
 
 ```bash
-zig fetch --save https://github.com/muhammad-fiaz/brotli.zig/archive/refs/tags/0.0.7.tar.gz
+zig fetch --save https://github.com/muhammad-fiaz/brotli.zig/archive/refs/tags/0.0.8.tar.gz
 ```
 
 For projects using **Zig 0.16.0**, install the `0.0.3` release:
@@ -292,10 +292,16 @@ defer sd.deinit();
 
 try sd.feed(chunk);
 var out_buf: [4096]u8 = undefined;
-while (!sd.isFinished()) {
+while (true) {
     const n = try sd.take(&out_buf);
     if (n == 0) break;
     // process out_buf[0..n]
+}
+sd.endInput(); // after the last chunk: remaining input is truncated if incomplete
+while (true) {
+    const n = try sd.take(&out_buf);
+    if (n == 0) break;
+    // process final out_buf[0..n]
 }
 ```
 
@@ -353,7 +359,7 @@ defer allocator.free(decomp);
 | `brotli.compressStream(alloc, reader, writer, opts)` | Stream compression via `std.Io` |
 | `brotli.decompressStream(alloc, reader, writer, opts)` | Stream decompression via `std.Io` |
 | `brotli.maxCompressedSize(src_size)` | Calculate upper bound on compressed size |
-| `brotli.versionString()` / `versionNumber()` | Library version (`0.0.7` / `7`) |
+| `brotli.versionString()` / `versionNumber()` | Library version (`0.0.8` / `7`) |
 
 ### Types
 
@@ -362,9 +368,9 @@ defer allocator.free(decomp);
 | `brotli.Compressor` | Reusable compressor: `init`, `compress`, `reset`, `attachDictionary`, `deinit` |
 | `brotli.Decompressor` | Reusable decompressor: `init`, `decompress`, `decompressInto`, `reset`, `attachDictionary`, `deinit` |
 | `brotli.StreamingCompressor` | Streaming compressor: `write(chunk, writer)`, `finish(writer)`, `process(chunk)`, `flushAlloc()`, `finishAlloc()` |
-| `brotli.StreamingDecompressor` | Streaming decompressor: `read(reader, writer)`, `feed(chunk)`, `take(out)`, `reset()` |
-| `brotli.CompressionOptions` | `quality`, `lgWin`, `mode`, `lgBlock`, `sizeHint`, `largeWindow`, `nPostfix`, `nDirect`, `customDictionary` |
-| `brotli.DecompressionOptions` | `largeWindow`, `customDictionary`, `maxOutputSize`, `ringBufferSizeLimit`, `metadataCallbacks` |
+| `brotli.StreamingDecompressor` | Streaming decompressor: `read(reader, writer)`, `feed(chunk)`, `endInput()`, `take(out)`, `reset(options)` |
+| `brotli.CompressionOptions` | `quality`, `lgWin`, `mode`, `lgBlock`, `disableLiteralContextModeling`, `sizeHint`, `largeWindow`, `nPostfix`, `nDirect`, `customDictionary`, `sharedDictionary`, `progress`, `progressCtx` |
+| `brotli.DecompressionOptions` | `largeWindow`, `cannyRingbufferAllocation`, `customDictionary`, `sharedDictionary`, `maxOutputSize`, `ringBufferSizeLimit`, `metadataCallbacks` |
 | `brotli.CompressionMode` | `.generic`, `.text`, `.font` |
 | `brotli.Error` | Canonical public error set: `CorruptStream`, `TruncatedInput`, `ResourceLimitExceeded`, etc. |
 | `brotli.ErrorCode` | Detailed Brotli codec error enumeration mirroring upstream specifications |
