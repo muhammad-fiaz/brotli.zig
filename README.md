@@ -11,8 +11,6 @@
 <a href="https://github.com/muhammad-fiaz/brotli.zig/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License"></a>
 <img src="https://img.shields.io/badge/platforms-linux%20%7C%20windows%20%7C%20macos-blue" alt="Supported Platforms">
 <a href="https://github.com/muhammad-fiaz/brotli.zig/releases/latest"><img src="https://img.shields.io/github/v/release/muhammad-fiaz/brotli.zig?label=Latest%20Release&style=flat-square" alt="Latest Release"></a>
-<a href="https://pay.muhammadfiaz.com"><img src="https://img.shields.io/badge/Sponsor-pay.muhammadfiaz.com-ff69b4?style=flat&logo=heart" alt="Sponsor"></a>
-<a href="https://github.com/sponsors/muhammad-fiaz"><img src="https://img.shields.io/badge/Sponsor-GitHub-pink?style=social&logo=github" alt="GitHub Sponsors"></a>
 <a href="https://hits.sh/muhammad-fiaz/brotli.zig/"><img src="https://hits.sh/muhammad-fiaz/brotli.zig.svg?label=Visitors&extraCount=0&color=green" alt="Repo Visitors"></a>
 
 <p><em>Fast, native Brotli compression for Zig.</em></p>
@@ -21,6 +19,7 @@
 <a href="https://muhammad-fiaz.github.io/brotli.zig/api/">API Reference</a> |
 <a href="https://muhammad-fiaz.github.io/brotli.zig/guide/getting-started">Quick Start</a> |
 <a href="CONTRIBUTING.md">Contributing</a></b>
+<a href="https://github.com/sponsors/muhammad-fiaz"><img src="https://img.shields.io/badge/GitHub%20Sponsors-Sponsor-181717?logo=github" alt="GitHub Sponsors"></a>
 
 </div>
 
@@ -167,8 +166,8 @@ Copy the repository into your project and reference it directly:
 
 ```zig
 const brotli = b.dependency("brotli", .{
-    .target = target,
-    .optimize = optimize,
+ .target = target,
+ .optimize = optimize,
 }).module("brotli");
 ```
 
@@ -176,7 +175,7 @@ Add the package to your own `build.zig.zon` without a URL:
 
 ```zig
 .dependencies = .{
-    .brotli = .{ .path = "../brotli.zig" },
+ .brotli = .{ .path = "../brotli.zig" },
 },
 ```
 
@@ -187,8 +186,8 @@ const target = b.standardTargetOptions(.{});
 const optimize = b.standardOptimizeOption(.{});
 
 const brotli_dep = b.dependency("brotli", .{
-    .target = target,
-    .optimize = optimize,
+ .target = target,
+ .optimize = optimize,
 });
 exe.root_module.addImport("brotli", brotli_dep.module("brotli"));
 ```
@@ -215,16 +214,16 @@ defer allocator.free(decompressed);
 
 ```zig
 const compressed = try brotli.compressWithOptions(allocator, data, .{
-    .quality = 9,          // 0..11
-    .lgWin = 22,           // 10..24 window bits
-    .mode = .text,         // .generic | .text | .font
-    .sizeHint = data.len,  // size hint for block allocation
+ .quality = 9, // 0..11
+ .lgWin = 22, // 10..24 window bits
+ .mode = .text, // .generic | .text | .font
+ .sizeHint = data.len, // size hint for block allocation
 });
 defer allocator.free(compressed);
 
 const decompressed = try brotli.decompressWithOptions(allocator, compressed, .{
-    .maxOutputSize = 10 * 1024 * 1024, // protect against decompression bombs
-    .ringBufferSizeLimit = 4 * 1024 * 1024,
+ .maxOutputSize = 10 * 1024 * 1024, // protect against decompression bombs
+ .ringBufferSizeLimit = 4 * 1024 * 1024,
 });
 defer allocator.free(decompressed);
 ```
@@ -293,15 +292,15 @@ defer sd.deinit();
 try sd.feed(chunk);
 var out_buf: [4096]u8 = undefined;
 while (true) {
-    const n = try sd.take(&out_buf);
-    if (n == 0) break;
-    // process out_buf[0..n]
+ const n = try sd.take(&out_buf);
+ if (n == 0) break;
+ // process out_buf[0..n]
 }
 sd.endInput(); // after the last chunk: remaining input is truncated if incomplete
 while (true) {
-    const n = try sd.take(&out_buf);
-    if (n == 0) break;
-    // process final out_buf[0..n]
+ const n = try sd.take(&out_buf);
+ if (n == 0) break;
+ // process final out_buf[0..n]
 }
 ```
 
@@ -458,3 +457,6 @@ This project does not depend on the upstream implementation.
 
 MIT License - see [LICENSE](LICENSE) for details.
 
+## Support
+
+If this project helps you, support its development through [GitHub Sponsors](https://github.com/sponsors/muhammad-fiaz).
